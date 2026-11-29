@@ -70,7 +70,7 @@ def cv2_imread_unicode(file_path, flags=cv2.IMREAD_COLOR):
 
 
 def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.5,
-                       detector=None, detect_cfg=None):
+                       detector=None, detect_cfg=None, ref_path=None):
     """单图推理并保存掩码
 
     :param detector: 可选，文字检测模型（textdet.load_detector 的返回值）。
@@ -78,6 +78,8 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
     :param detect_cfg: 字典，控制检测参数：
                        long_side（推理长边，默认1536）、threshold（默认0.3）、
                        mode（union/detect/unet）、dilate（膨胀像素）、min_area（最小连通域）
+    :param ref_path: 可选，上层图（译文页）路径。给了就能把「译文页没改动过」的
+                     文字块剔除掉——气泡外那些汉化版原样保留的语气词、艺术字不必盖蒙版。
     """
     # 加载原图
     img = Image.open(img_path).convert("RGB")
@@ -119,6 +121,11 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
             from textdet import text_mask_from_image
             cfg = detect_cfg or {}
             bgr = np.asarray(img)[:, :, ::-1].copy()   # PIL(RGB) -> BGR
+            ref_bgr = None
+            if ref_path and cfg.get('diff_gate', True):
+                ref_img = cv2.imdecode(np.fromfile(ref_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if ref_img is not None:
+                    ref_bgr = ref_img
             merged = text_mask_from_image(
                 detector, bgr,
                 long_side=cfg.get('long_side'),
@@ -128,8 +135,12 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
                 unet_mask=np.asarray(pred_mask_img),
                 mode=cfg.get('mode', 'union'),
                 dilate=cfg.get('dilate', 2),
-                min_area=cfg.get('min_area', 16),
+                min_area=cfg.get('min_area', 60),
                 ink_snap=cfg.get('ink_snap', True),
+                strong=cfg.get('strong'),
+                cluster_filter=cfg.get('cluster_filter', True),
+                ref_bgr=ref_bgr,
+                diff_gate=cfg.get('diff_gate', True),
             )
             pred_mask_img = Image.fromarray(merged)
         except Exception as e:

@@ -81,6 +81,8 @@ def build_text_detector(config, device):
         'threshold': config.get('textDetectThreshold', 0.3),
         'mode': config.get('textDetectMode', 'union'),
         'dilate': config.get('textDetectDilate', 2),
+        # 译文页没改动过的块（未翻译的语气词、艺术字）不盖蒙版
+        'diff_gate': config.get('textDetectDiffGate', True),
     }
     if not config.get('textDetect', True):
         print("文字检测增强：已关闭，使用原蒙版模型")
@@ -320,7 +322,8 @@ def start_ps_task(param, task_id):
                 mask_path = None
             else:
                 mask_path = infer_single_image(bottom_img_path, model, save_dir=temp_mask_dir, device=device,
-                                                 detector=text_detector, detect_cfg=detect_cfg)
+                                                 detector=text_detector, detect_cfg=detect_cfg,
+                                                 ref_path=up_img_path)
             ps_auto_composite_layers(bottom_img_path, up_img_path, mask_path,
                                      color_level=color_level,
                                      filter_blur=filter_blur,
