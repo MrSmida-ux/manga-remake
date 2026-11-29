@@ -115,7 +115,8 @@
                     <div v-if="config.textDetect">
                         <div style="color:#909399;font-size:12px;line-height:1.6;margin:4px 0 6px;">
                             仅 AMD 显卡（DirectML 通道）启用；NVIDIA / CPU 环境会自动按原来的蒙版逻辑运行，<br>
-                            没有下载检测权重（weight_det/detect-20241225.ckpt）时同样自动回退。
+                            没有下载检测权重（weight_det/detect-20241225.ckpt）时同样自动回退。<br>
+                            检测固定用显卡，不受上面「使用CPU生成MASK」影响。
                         </div>
                         <el-select v-model="config.textDetectMode" size="small" style="width:300px;"
                                    @change="saveConfig">

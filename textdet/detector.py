@@ -76,6 +76,14 @@ def _resize_keep_ratio(img, long_side):
     return cv2.resize(img, (rw, rh), interpolation=interp), rw, rh
 
 
+def _net_device(net):
+    """取模型权重所在设备（检测可能跑在显卡上，而蒙版模型在 CPU）。"""
+    try:
+        return next(net.parameters()).device
+    except (StopIteration, AttributeError):
+        return None
+
+
 def predict_text_mask(net, img_bgr, long_side=None, device=None, scales=None):
     """返回与原图同尺寸的文字概率图（float32，0~1）。
 
@@ -83,6 +91,8 @@ def predict_text_mask(net, img_bgr, long_side=None, device=None, scales=None):
     DBNet 对尺度敏感，同一段竖排文字在某个尺度上可能整块漏检，
     多尺度能显著降低漏检率（代价是推理时间约翻倍）。
     """
+    if device is None:
+        device = _net_device(net)
     if scales is None:
         scales = (long_side,) if long_side else (1024, 2048)
     elif isinstance(scales, (int, float)):
@@ -103,6 +113,8 @@ def predict_text_mask(net, img_bgr, long_side=None, device=None, scales=None):
 def _predict_once(net, img_bgr, long_side, device=None):
     if img_bgr is None or img_bgr.size == 0:
         raise ValueError("空图像")
+    if device is None:
+        device = _net_device(net)
     h, w = img_bgr.shape[:2]
 
     small, rw, rh = _resize_keep_ratio(img_bgr, long_side)

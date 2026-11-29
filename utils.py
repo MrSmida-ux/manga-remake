@@ -124,7 +124,7 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
                 long_side=cfg.get('long_side'),
                 scales=cfg.get('scales'),
                 threshold=cfg.get('threshold', 0.3),
-                device=device,
+                # 设备由检测模型自己决定（检测固定走显卡，与蒙版模型可能不在同一设备）
                 unet_mask=np.asarray(pred_mask_img),
                 mode=cfg.get('mode', 'union'),
                 dilate=cfg.get('dilate', 2),

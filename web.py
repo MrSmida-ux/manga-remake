@@ -40,6 +40,23 @@ def is_directml_device(device):
     """
     return "privateuseone" in str(device).lower()
 
+
+def directml_device():
+    """能拿到 DirectML 设备就返回，否则返回 None。
+
+    注意：文字检测**不看**「使用CPU生成MASK」那个开关——
+    原蒙版模型体积小、放在 CPU 上也够快，但文字检测要多尺度跑大图，
+    因此只要机器有 DirectML 设备就固定用它，两套模型各用各的设备。
+    """
+    if not HAS_DIRECTML:
+        return None
+    try:
+        if torch_directml.is_available():
+            return torch_directml.device()
+    except Exception:
+        pass
+    return None
+
 from ResNetUNet import ResNetUNet
 from utils import infer_single_image, ps_auto_composite_layers, match_comics_2, split_image, ps_auto_white, psd_to_jpg, \
     psd_to_png
@@ -70,14 +87,21 @@ def build_text_detector(config, device):
         return None, detect_cfg
     if not HAS_TEXTDET:
         return None, detect_cfg
-    # 仅 AMD(含 Intel 核显) 的 DirectML 通道启用；NVIDIA / CPU 走原逻辑
-    if not is_directml_device(device) and os.environ.get("TEXTDET_FORCE", "") != "1":
-        print(f"文字检测增强：本功能针对 AMD 显卡（DirectML）调优，当前设备为 {device}，"
-              f"按原逻辑运行；如需强制启用，设置环境变量 TEXTDET_FORCE=1")
-        return None, detect_cfg
+
+    # 检测模型自己选设备：有 DirectML 就用显卡，与「使用CPU生成MASK」无关
+    forced = os.environ.get("TEXTDET_FORCE", "") == "1"
+    det_device = device if is_directml_device(device) else directml_device()
+    if det_device is None:
+        if not forced:
+            print(f"文字检测增强：未找到 DirectML 设备（AMD 显卡），按原逻辑运行；"
+                  f"如需强制在 {device} 上跑，设置环境变量 TEXTDET_FORCE=1")
+            return None, detect_cfg
+        det_device = device
+        print(f"文字检测增强：TEXTDET_FORCE=1，强制在 {det_device} 上运行（速度可能很慢）")
+
     try:
-        detector = load_text_detector(device=device)
-        print(f"文字检测增强：开启（AMD/DirectML，模式={detect_cfg['mode']}，"
+        detector = load_text_detector(device=det_device)
+        print(f"文字检测增强：开启（检测设备={det_device}，模式={detect_cfg['mode']}，"
               f"尺度={detect_cfg['scales']}，阈值={detect_cfg['threshold']}）")
         return detector, detect_cfg
     except Exception as e:
