@@ -11,3 +11,6 @@ torchvision==0.19.1
 tqdm==4.67.1
 scikit-image~=0.21.0
 opencv-python~=4.12.0.88
+einops
+# AMD 显卡走 DirectML 时需要（NVIDIA / CPU 环境可不装，文字检测增强会自动回退）
+# torch-directml

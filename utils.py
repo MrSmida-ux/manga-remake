@@ -69,8 +69,16 @@ def cv2_imread_unicode(file_path, flags=cv2.IMREAD_COLOR):
         return None
 
 
-def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.5):
-    """单图推理并保存掩码"""
+def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.5,
+                       detector=None, detect_cfg=None):
+    """单图推理并保存掩码
+
+    :param detector: 可选，文字检测模型（textdet.load_detector 的返回值）。
+                     传入后会把检测到的文字区域并入 UNet 蒙版，补上气泡框外的文字。
+    :param detect_cfg: 字典，控制检测参数：
+                       long_side（推理长边，默认1536）、threshold（默认0.3）、
+                       mode（union/detect/unet）、dilate（膨胀像素）、min_area（最小连通域）
+    """
     # 加载原图
     img = Image.open(img_path).convert("RGB")
     original_size = img.size
@@ -105,7 +113,31 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
 
     pred_mask_img = pred_mask_img.resize(original_size, Image.NEAREST)
 
+    # ===== 文字检测增强：把检测到的文字区域并入蒙版（补气泡框外的字） =====
+    if detector is not None:
+        try:
+            from textdet import text_mask_from_image
+            cfg = detect_cfg or {}
+            bgr = np.asarray(img)[:, :, ::-1].copy()   # PIL(RGB) -> BGR
+            merged = text_mask_from_image(
+                detector, bgr,
+                long_side=cfg.get('long_side'),
+                scales=cfg.get('scales'),
+                threshold=cfg.get('threshold', 0.3),
+                device=device,
+                unet_mask=np.asarray(pred_mask_img),
+                mode=cfg.get('mode', 'union'),
+                dilate=cfg.get('dilate', 2),
+                min_area=cfg.get('min_area', 16),
+                ink_snap=cfg.get('ink_snap', True),
+            )
+            pred_mask_img = Image.fromarray(merged)
+        except Exception as e:
+            print(f"[textdet] 文字检测增强失败，已退回原蒙版：{e}")
+
     # 保存掩码
+    if save_dir and not os.path.isdir(save_dir):
+        os.makedirs(save_dir, exist_ok=True)
     save_path = os.path.join(save_dir, f"{img_base}_pred_mask.png")
     pred_mask_img.save(save_path)
     return save_path

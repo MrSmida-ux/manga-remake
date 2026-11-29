@@ -12,9 +12,77 @@ from flask import Flask, send_from_directory, send_file, request
 import pythoncom
 from photoshop import Session
 
+# 尝试加载 AMD/Intel/NVIDIA(笔记本双卡) 等 DirectX 12 GPU 后端
+try:
+    import torch_directml
+
+    HAS_DIRECTML = True
+except Exception:
+    HAS_DIRECTML = False
+
+
+def choose_device(force_cpu=False):
+    """按优先级选择推理设备：NVIDIA CUDA > DirectML(AMD/Intel等) > CPU"""
+    if force_cpu:
+        return torch.device("cpu")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if HAS_DIRECTML and torch_directml.is_available():
+        return torch_directml.device()
+    return torch.device("cpu")
+
+
+def is_directml_device(device):
+    """判断当前推理设备是否走 DirectML（AMD 显卡 / Intel 核显 的 DX12 通道）。
+
+    文字检测增强是在 AMD 显卡 + DirectML 上调好参数的，
+    非 AMD 环境（NVIDIA CUDA / 纯 CPU）默认回退到原来的蒙版逻辑。
+    """
+    return "privateuseone" in str(device).lower()
+
 from ResNetUNet import ResNetUNet
 from utils import infer_single_image, ps_auto_composite_layers, match_comics_2, split_image, ps_auto_white, psd_to_jpg, \
     psd_to_png
+
+# 文字检测增强（可选）：模型或依赖缺失时自动退回原逻辑，不影响主流程
+try:
+    from textdet import load_detector as load_text_detector
+
+    HAS_TEXTDET = True
+except Exception as _e:
+    print(f"[textdet] 文字检测模块不可用，将只使用原蒙版模型：{_e}")
+    HAS_TEXTDET = False
+
+
+def build_text_detector(config, device):
+    """按配置加载文字检测模型，返回 (detector, detect_cfg)；关闭或失败时 detector 为 None。"""
+    base = int(config.get('textDetectSize', 2048) or 2048)
+    scales = sorted({max(512, base // 2), max(512, base)})
+    detect_cfg = {
+        'long_side': base,
+        'scales': tuple(scales),
+        'threshold': config.get('textDetectThreshold', 0.3),
+        'mode': config.get('textDetectMode', 'union'),
+        'dilate': config.get('textDetectDilate', 2),
+    }
+    if not config.get('textDetect', True):
+        print("文字检测增强：已关闭，使用原蒙版模型")
+        return None, detect_cfg
+    if not HAS_TEXTDET:
+        return None, detect_cfg
+    # 仅 AMD(含 Intel 核显) 的 DirectML 通道启用；NVIDIA / CPU 走原逻辑
+    if not is_directml_device(device) and os.environ.get("TEXTDET_FORCE", "") != "1":
+        print(f"文字检测增强：本功能针对 AMD 显卡（DirectML）调优，当前设备为 {device}，"
+              f"按原逻辑运行；如需强制启用，设置环境变量 TEXTDET_FORCE=1")
+        return None, detect_cfg
+    try:
+        detector = load_text_detector(device=device)
+        print(f"文字检测增强：开启（AMD/DirectML，模式={detect_cfg['mode']}，"
+              f"尺度={detect_cfg['scales']}，阈值={detect_cfg['threshold']}）")
+        return detector, detect_cfg
+    except Exception as e:
+        print(f"[textdet] 检测模型加载失败，使用原蒙版模型：{e}")
+        return None, detect_cfg
 
 # 关键配置：static_folder 指定静态文件根目录为 web
 # Flask 自动将 / 映射为 web/index.html，且支持访问目录内所有文件
@@ -171,13 +239,14 @@ def start_ps_task(param, task_id):
             print(f"weight目录下未找到模型文件")
             return
         use_model = os.path.join('weight', models[-1])
-        if config['maskUseCPU']:
-            device = torch.device("cpu")
-        else:
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model = ResNetUNet(n_channels=3, n_classes=1, local_model=True).to(device)
-        model.load_state_dict(torch.load(use_model, weights_only=True, map_location=device))
+        device = choose_device(force_cpu=config['maskUseCPU'])
+        print(f"使用设备：{device}")
+        model = ResNetUNet(n_channels=3, n_classes=1, local_model=True)
+        # DirectML 对 map_location=torch.device('privateuseone:0') 支持不好，先加载到 CPU 再转移
+        model.load_state_dict(torch.load(use_model, weights_only=True, map_location='cpu'))
+        model.to(device)
         model.eval()
+        text_detector, detect_cfg = build_text_detector(config, device)
         temp_mask_dir = 'temp_mask'
         if config['maskTempDir']:
             temp_mask_dir = config['maskTempDir']
@@ -226,7 +295,8 @@ def start_ps_task(param, task_id):
             if no_mask:
                 mask_path = None
             else:
-                mask_path = infer_single_image(bottom_img_path, model, save_dir=temp_mask_dir, device=device)
+                mask_path = infer_single_image(bottom_img_path, model, save_dir=temp_mask_dir, device=device,
+                                                 detector=text_detector, detect_cfg=detect_cfg)
             ps_auto_composite_layers(bottom_img_path, up_img_path, mask_path,
                                      color_level=color_level,
                                      filter_blur=filter_blur,
@@ -256,13 +326,14 @@ def start_ps_white_task(param, task_id):
             print(f"weight目录下未找到模型文件")
             return
         use_model = os.path.join('weight', models[-1])
-        if config['maskUseCPU']:
-            device = torch.device("cpu")
-        else:
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model = ResNetUNet(n_channels=3, n_classes=1, local_model=True).to(device)
-        model.load_state_dict(torch.load(use_model, weights_only=True, map_location=device))
+        device = choose_device(force_cpu=config['maskUseCPU'])
+        print(f"使用设备：{device}")
+        model = ResNetUNet(n_channels=3, n_classes=1, local_model=True)
+        # DirectML 对 map_location=torch.device('privateuseone:0') 支持不好，先加载到 CPU 再转移
+        model.load_state_dict(torch.load(use_model, weights_only=True, map_location='cpu'))
+        model.to(device)
         model.eval()
+        text_detector, detect_cfg = build_text_detector(config, device)
         temp_mask_dir = 'temp_mask'
         if config['maskTempDir']:
             temp_mask_dir = config['maskTempDir']
@@ -303,7 +374,8 @@ def start_ps_white_task(param, task_id):
             save_psd_path = os.path.join(task_path, 'PSD', item.with_suffix('.psd').name)
             os.makedirs(os.path.dirname(save_psd_path), exist_ok=True)
             item_path = str(item.absolute())
-            mask_path = infer_single_image(item_path, model, save_dir=temp_mask_dir, device=device)
+            mask_path = infer_single_image(item_path, model, save_dir=temp_mask_dir, device=device,
+                                               detector=text_detector, detect_cfg=detect_cfg)
             ps_auto_white(item_path, mask_path, color_level=color_level,
                           filter_blur=filter_blur,
                           filter_sharp=filter_sharp,
