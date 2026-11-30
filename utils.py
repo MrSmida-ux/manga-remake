@@ -966,7 +966,7 @@ def match_color_to_base(top_path, bg_path, mask_path, out_dir='temp_align', stre
       局部明暗）是空间不均匀的。整页匹配只能给一个平均解，蒙版区合成后
       仍会显出「一块灰底」。这里按蒙版连通块逐块对齐：
 
-        - 纸白按块等比例缩放到底图该块外圈（环带）的纸白
+        - 块内「背景中位」（纸+网点的中间调）等比缩放到块外环带的纸白（p85）
           → 气泡底、字周围的底色与周边一致，看不出补丁
         - 色度取环带底图的色偏（暖/冷），补到上层的中性像素上
           → 旧图被转成纯灰度、贴到暖白底图上发灰的问题
@@ -1000,8 +1000,6 @@ def match_color_to_base(top_path, bg_path, mask_path, out_dir='temp_align', stre
     if n <= 1:
         return top_path
 
-    # 底图环带的纸白/墨黑（整页参考，块太小取不到时兜底）
-    W_bg_all, K_bg_all = _paper_of(gbg[ring > 0])
     # 底图环带色度（LAB 的 a/b，纸色偏暖/偏冷）
     bg_lab = cv2.cvtColor(bg, cv2.COLOR_BGR2LAB).astype(np.float32)
     top_lab = cv2.cvtColor(top, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -1017,12 +1015,12 @@ def match_color_to_base(top_path, bg_path, mask_path, out_dir='temp_align', stre
         if sub.sum() < 500:
             continue
         blk = gtop[y:y + bh, x:x + bw]
-        # 纸像素用相对阈值（整块偏暗时也能取到）
-        thr = max(120.0, float(np.percentile(blk[sub], 80)) * 0.92)
-        sub_paper = sub & (blk > thr)
-        if sub_paper.sum() < 80:            # 块里几乎没有纸（满字/黑底），跳过
-            continue
-        W_t, _ = _paper_of(blk[sub_paper])
+        # 背景像素 = 纸 + 网点（旧图纸泛灰也要算进来），不含墨线。
+        # 不用「亮部 80 分位以上」，那样只剩最白的点，见下面的判据说明。
+        sub_bg = sub & (blk > 110)
+        if sub_bg.sum() < 150 or sub_bg.sum() < 0.25 * sub.sum():
+            continue                        # 满字 / 黑底块：没有可对齐的底色
+        sub_paper = sub_bg
         # 环带：只取同一块附近的地
         pad = 20
         y0, x0 = max(0, y - pad), max(0, x - pad)
@@ -1035,13 +1033,22 @@ def match_color_to_base(top_path, bg_path, mask_path, out_dir='temp_align', stre
             near_paper = near & (gb_n > max(120.0, float(np.percentile(nv, 80)) * 0.92))
         else:
             near_paper = near
-        W_b, K_b = _paper_of(gb_n[near_paper])
-        if W_b is None or W_t is None or W_t < 100:
-            W_b, K_b = W_bg_all, K_bg_all
-        if not W_b or not W_t:
-            continue
-        # 只做白场等比例缩放：纸白对齐，黑场本来就接近，不用平移（避免字发灰）
-        scale = float(np.clip(W_b / W_t, 0.68, 1.55))
+        # ── 判据：块内「背景中位」→ 环带「纸白」(p85) ──
+        # 以前用 99 分位白场做比值，两版白纸都顶在 255，比值恒为 1，
+        # 逐块对齐等于空转（实测改动量 <2 级）。旧图这块泛灰时，白场
+        # 照样能取到 255 的白点，但中间调（大片网点的平均观感）已经
+        # 低了二三十级，肉眼看就是「一块灰底」。所以源改比中位。
+        # 目标不取「底图同块中位」——同块里是日文原文，字多字少会把
+        # 中位带偏；改取块外环带的亮部（p85），那是这一片真正的纸白。
+        M_t = float(np.median(blk[sub_bg]))
+        if M_t < 190:
+            continue                        # 块内压在深色画面上，不是纸，别提亮
+        if nv.size > 80:
+            M_b = float(np.median(nv[nv >= np.percentile(nv, 85)]))
+        else:
+            M_b = 255.0
+        # 限幅收紧：逐块只修「旧图偏暗/偏灰」，不承担整页明暗差（那交给整页匹配）
+        scale = float(np.clip(M_b / max(M_t, 1.0), 0.85, 1.20))
         scale = 1.0 + (scale - 1.0) * float(np.clip(strength, 0, 1))
         out[y:y + bh, x:x + bw][sub] *= scale
 
