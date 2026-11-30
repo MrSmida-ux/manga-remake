@@ -83,6 +83,8 @@ def build_text_detector(config, device):
         'dilate': config.get('textDetectDilate', 2),
         # 译文页没改动过的块（未翻译的语气词、艺术字）不盖蒙版
         'diff_gate': config.get('textDetectDiffGate', True),
+        # 挑不出笔画、或全屏看只有几像素的碎块不盖蒙版
+        'speck': config.get('textDetectSpeck', True),
     }
     if not config.get('textDetect', True):
         print("文字检测增强：已关闭，使用原蒙版模型")

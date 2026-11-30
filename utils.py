@@ -141,6 +141,7 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
                 cluster_filter=cfg.get('cluster_filter', True),
                 ref_bgr=ref_bgr,
                 diff_gate=cfg.get('diff_gate', True),
+                speck_filter=cfg.get('speck', True),
             )
             pred_mask_img = Image.fromarray(merged)
         except Exception as e:

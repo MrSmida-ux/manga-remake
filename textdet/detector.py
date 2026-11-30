@@ -279,6 +279,57 @@ def _drop_no_ink(mask, img_bgr, min_frac=0.02, max_std=18.0, min_area=150):
     return np.where(keep[labels], 255, 0).astype(np.uint8)
 
 
+def _drop_unreadable(mask, img_bgr, ref_height=1440.0, ink_frac=0.004,
+                     tiny_ink=0.02, min_screen=9.0):
+    """去掉「根本看不清、也不可能是字」的碎块。
+
+    两类，都很保守：
+
+    1. 块里挑不出任何笔画。全图自适应二值化在这块内一个墨点都没有，
+       说明这里是平滑的暗部/高光（黑头发、网点渐变），没有字迹。
+       真正有字的地方，哪怕白底浅灰字，笔画与背景的差也远大于阈值 12。
+    2. 按「整页全屏显示」缩放后最长边不到 min_screen 像素，且笔画占比也极低。
+       27 寸 1440p 屏看整页约缩放 0.6~0.7，这种块在屏幕上只有几个像素，
+       是网点/高光的疙瘩，不是可读的字。
+
+    只在文档说明里出现的那点误检上动手，不影响成块的文字。
+    """
+    if mask is None or img_bgr is None:
+        return mask
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        return mask
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    ink = _ink_map(gray) > 0
+    scale = float(ref_height) / float(mask.shape[0])
+    keep = np.ones(n, dtype=bool)
+    keep[0] = False
+    total = 0.0
+    lost = 0.0
+    for i in range(1, n):
+        x, y, w_, h_, a = stats[i]
+        total += a
+        sub = labels[y:y + h_, x:x + w_] == i
+        frac = float(ink[y:y + h_, x:x + w_][sub].mean()) if sub.any() else 1.0
+        if frac < ink_frac:
+            keep[i] = False
+            lost += a
+            continue
+        if frac < tiny_ink and max(w_, h_) * scale < min_screen:
+            keep[i] = False
+            lost += a
+    # 一页里要丢的蒙版太多，说明这页整体挑不出笔画（全黑跨页、网点底），
+    # 判断不可靠，宁可不筛
+    if total > 0 and lost / total > 0.3:
+        return mask
+    if not lost:
+        return mask
+    if os.environ.get("TEXTD_DEBUG"):
+        print("  [speck] 丢弃 %d/%d 块，面积占蒙版 %.1f%%"
+              % (int((~keep[1:]).sum()), n - 1, lost / total * 100))
+    return np.where(keep[labels], 255, 0).astype(np.uint8)
+
+
 def _drop_unbacked_unet(unet_bin, det, det_prob, near=6, min_prob=0.02,
                         min_area=200, max_drop=0.5):
     """去掉老 UNet 蒙版里「检测器完全没响应」的成片块。
@@ -509,7 +560,7 @@ def filter_unchanged_blocks(mask, img_bgr, ref_bgr, ratio=0.11, search=2,
 def merge_masks(unet_mask, det_prob, threshold=0.3, mode="union",
                 dilate=2, min_area=60, close_ksize=3, img_bgr=None, ink_snap=True,
                 strong=None, cluster_filter=True, fill_holes=True, fill_boxes=True,
-                ref_bgr=None, diff_gate=True):
+                ref_bgr=None, diff_gate=True, speck_filter=True):
     """把检测概率图与原有 UNet 蒙版融合。
 
     :param unet_mask: uint8 0/255，和原图同尺寸（可为 None）
@@ -524,6 +575,7 @@ def merge_masks(unet_mask, det_prob, threshold=0.3, mode="union",
     :param fill_boxes: 把小块文字的外接框填实，避免只盖住半个字
     :param ref_bgr: 上层图（译文页）；给了才能做「未改动区域」筛选
     :param diff_gate: 丢掉译文页没改动过的块（气泡外未翻译的语气词、艺术字）
+    :param speck_filter: 丢掉「挑不出笔画、或全屏看只有几像素」的碎块
     :return: uint8 0/255 蒙版
     """
     mode = (mode or "union").lower()
@@ -548,6 +600,8 @@ def merge_masks(unet_mask, det_prob, threshold=0.3, mode="union",
         det = _fill_holes(det)
     if diff_gate and ref_bgr is not None:
         det = filter_unchanged_blocks(det, img_bgr, ref_bgr)
+    if speck_filter:
+        det = _drop_unreadable(det, img_bgr)
 
     if mode == "detect" or unet_mask is None:
         return det
@@ -566,17 +620,19 @@ def merge_masks(unet_mask, det_prob, threshold=0.3, mode="union",
         # UNet 的块并进来之后再筛一次：脸上/手臂上那种成片误检，
         # 两版都一样、字根本没换，留着只会把旧图糊到新图上
         merged = filter_unchanged_blocks(merged, img_bgr, ref_bgr)
+    if speck_filter:
+        merged = _drop_unreadable(merged, img_bgr)
     return merged
 
 
 def text_mask_from_image(net, img_bgr, long_side=None, threshold=0.3, device=None,
                          unet_mask=None, mode="union", dilate=2, min_area=60, scales=None,
                          ink_snap=True, strong=None, cluster_filter=True, fill_holes=True,
-                         ref_bgr=None, diff_gate=True):
+                         ref_bgr=None, diff_gate=True, speck_filter=True):
     """便捷封装：检测 + 融合一次到位。scales 不传时用多尺度默认值。"""
     prob = predict_text_mask(net, img_bgr, long_side=long_side, device=device, scales=scales)
     return merge_masks(unet_mask, prob, threshold=threshold, mode=mode,
                        dilate=dilate, min_area=min_area,
                        img_bgr=img_bgr if ink_snap else None, ink_snap=ink_snap,
                        strong=strong, cluster_filter=cluster_filter, fill_holes=fill_holes,
-                       ref_bgr=ref_bgr, diff_gate=diff_gate)
+                       ref_bgr=ref_bgr, diff_gate=diff_gate, speck_filter=speck_filter)

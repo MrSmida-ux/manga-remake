@@ -137,6 +137,15 @@
                             所以上层图是多年前的旧扫描、画质更差也不影响判断。
                             若两版整体差异过大（配对错误、整页重绘）会自动放弃筛选，退回原行为。
                         </div>
+                        <br>
+                        <el-switch v-model="config.textDetectSpeck"
+                                   active-text="清掉看不清的碎块（黑头发、网点的疙瘩）"
+                                   @change="saveConfig"></el-switch>
+                        <div style="color:#909399;font-size:12px;line-height:1.6;margin:2px 0 0;">
+                            只丢两类：块里挑不出任何笔画（平滑暗部/高光），
+                            以及整页全屏看时最长边不到 9 像素的疙瘩。<br>
+                            怀疑误伤了很小的字，可以关掉这项。
+                        </div>
                     </div>
                     <br>
                     <el-switch v-model="config.cv2Align" active-text="对齐图层使用cv2而不是ps"

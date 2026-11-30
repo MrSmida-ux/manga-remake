@@ -25,6 +25,7 @@ new Vue({
       maskUseCPU: true,
       textDetect: true,
       textDetectDiffGate: true,
+      textDetectSpeck: true,
       textDetectMode: 'union',
       textDetectThreshold: 0.3,
       textDetectSize: 2048,
