@@ -628,11 +628,35 @@ def merge_masks(unet_mask, det_prob, threshold=0.3, mode="union",
 def text_mask_from_image(net, img_bgr, long_side=None, threshold=0.3, device=None,
                          unet_mask=None, mode="union", dilate=2, min_area=60, scales=None,
                          ink_snap=True, strong=None, cluster_filter=True, fill_holes=True,
-                         ref_bgr=None, diff_gate=True, speck_filter=True):
-    """便捷封装：检测 + 融合一次到位。scales 不传时用多尺度默认值。"""
+                         ref_bgr=None, diff_gate=True, speck_filter=True, ref_detect=False):
+    """便捷封装：检测 + 融合一次到位。scales 不传时用多尺度默认值。
+
+    :param ref_detect: 对上层译文页也跑一遍同样的检测，结果并进蒙版。
+        底图检测靠的是「这一块看起来像字」，新版底图上字体/排版换了、或者
+        字压在深色画面上时容易漏；而上层图里那些笔画正是要被替换掉的东西，
+        直接在上面检测，能把漏掉的整块文字补回来。仍然过差异门控，
+        两版完全一样的块（未翻译的拟声字）不会被盖。
+    """
     prob = predict_text_mask(net, img_bgr, long_side=long_side, device=device, scales=scales)
-    return merge_masks(unet_mask, prob, threshold=threshold, mode=mode,
-                       dilate=dilate, min_area=min_area,
-                       img_bgr=img_bgr if ink_snap else None, ink_snap=ink_snap,
-                       strong=strong, cluster_filter=cluster_filter, fill_holes=fill_holes,
-                       ref_bgr=ref_bgr, diff_gate=diff_gate, speck_filter=speck_filter)
+    merged = merge_masks(unet_mask, prob, threshold=threshold, mode=mode,
+                         dilate=dilate, min_area=min_area,
+                         img_bgr=img_bgr if ink_snap else None, ink_snap=ink_snap,
+                         strong=strong, cluster_filter=cluster_filter, fill_holes=fill_holes,
+                         ref_bgr=ref_bgr, diff_gate=diff_gate, speck_filter=speck_filter)
+    if not ref_detect or ref_bgr is None:
+        return merged
+    h, w = img_bgr.shape[:2]
+    ref_al = ref_bgr
+    if ref_al.shape[:2] != (h, w):
+        ref_al = cv2.resize(ref_al, (w, h), interpolation=cv2.INTER_AREA)
+    prob_ref = predict_text_mask(net, ref_al, long_side=long_side, device=device, scales=scales)
+    m_ref = merge_masks(None, prob_ref, threshold=threshold, mode="detect",
+                        dilate=dilate, min_area=min_area,
+                        img_bgr=ref_al if ink_snap else None, ink_snap=ink_snap,
+                        strong=strong, cluster_filter=cluster_filter, fill_holes=fill_holes,
+                        ref_bgr=None, diff_gate=False, speck_filter=speck_filter)
+    if m_ref is None:
+        return merged
+    if diff_gate:
+        m_ref = filter_unchanged_blocks(m_ref, img_bgr, ref_al)
+    return cv2.bitwise_or(merged, m_ref)

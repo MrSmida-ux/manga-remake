@@ -85,6 +85,8 @@ def build_text_detector(config, device):
         'diff_gate': config.get('textDetectDiffGate', True),
         # 挑不出笔画、或全屏看只有几像素的碎块不盖蒙版
         'speck': config.get('textDetectSpeck', True),
+        # 上层译文页也检测一遍，与底图结果取并集，补底图漏掉的整块文字
+        'ref_detect': config.get('textDetectRefDetect', True),
     }
     if not config.get('textDetect', True):
         print("文字检测增强：已关闭，使用原蒙版模型")

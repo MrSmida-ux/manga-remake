@@ -169,6 +169,14 @@
                                 <i class="el-icon-info opt-info"></i>
                             </el-tooltip>
                         </div>
+                        <div class="opt-row">
+                            <el-switch v-model="config.textDetectRefDetect" @change="saveConfig"></el-switch>
+                            <span class="opt-label">上层译文页也检测一遍</span>
+                            <el-tooltip placement="top" popper-class="ui-tip"
+                                        content="上层旧译文页也跑同样的检测，结果与底图检测取并集。底图上字体换了、或字压在深色画面上时容易漏整块，这一项能把它们补回来。仍会跳过两版一样的未翻译字。检测耗时约翻倍。">
+                                <i class="el-icon-info opt-info"></i>
+                            </el-tooltip>
+                        </div>
                     </div>
 
                     <div class="section-title">上层图处理</div>

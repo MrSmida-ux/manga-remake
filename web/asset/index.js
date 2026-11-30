@@ -26,6 +26,7 @@ new Vue({
       textDetect: true,
       textDetectDiffGate: true,
       textDetectSpeck: true,
+      textDetectRefDetect: true,
       textDetectMode: 'union',
       textDetectThreshold: 0.3,
       textDetectSize: 2048,

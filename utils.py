@@ -156,6 +156,8 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
                 ref_bgr=ref_bgr,
                 diff_gate=cfg.get('diff_gate', True),
                 speck_filter=cfg.get('speck', True),
+                # 上层译文页也检测一遍，并进蒙版，补底图漏掉的整块文字
+                ref_detect=cfg.get('ref_detect', True),
             )
             pred_mask_img = Image.fromarray(merged)
         except Exception as e:
