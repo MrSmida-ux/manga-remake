@@ -246,6 +246,79 @@ def snap_to_ink(mask, img_bgr, radius=2, contrast=16, connected=True):
     return merged
 
 
+def _drop_no_ink(mask, img_bgr, min_frac=0.02, max_std=18.0, min_area=150):
+    """去掉蒙版里「原图这块根本没有墨线」的块。
+
+    黑头发、纯黑网点、暗部阴影上，自适应二值化挑不出任何笔画（墨线占比 0），
+    说明这里压根没有字，蒙版只是把一块画糊掉。真正的文字块哪怕字很淡，
+    也总会有笔画；黑底白字的气泡四周同样会挑出墨线，不会被误删。
+    """
+    if mask is None or img_bgr is None:
+        return mask
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    ink = _ink_map(gray) > 0
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        return mask
+    keep = np.ones(n, dtype=bool)
+    keep[0] = False
+    changed = False
+    for i in range(1, n):
+        x, y, w_, h_, a = stats[i]
+        if a < min_area:
+            continue
+        sub = gray[y:y + h_, x:x + w_]
+        if float(sub.std()) > max_std:
+            continue
+        if float(ink[y:y + h_, x:x + w_].mean()) >= min_frac:
+            continue
+        keep[i] = False
+        changed = True
+    if not changed:
+        return mask
+    return np.where(keep[labels], 255, 0).astype(np.uint8)
+
+
+def _drop_unbacked_unet(unet_bin, det, det_prob, near=6, min_prob=0.02,
+                        min_area=200, max_drop=0.5):
+    """去掉老 UNet 蒙版里「检测器完全没响应」的成片块。
+
+    UNet 是项目原有的蒙版模型，偶尔会把大片网点/皮肤阴影当成文字，
+    糊出一整块（用户看到的就是脸上、手臂上莫名其妙的一坨）。
+    DBNet 在这些位置的概率是 0.000，而真实文字块内一定能看到响应，
+    所以「UNet 有、检测器整块没有」的大块基本可以确定是误检。
+
+    只对大块（>= min_area）动手，小块留着无所谓；如果被判掉的块太多，
+    说明检测器这一页整体失灵，那就不筛，保持原样。
+    """
+    if unet_bin is None or det is None or det_prob is None:
+        return unet_bin
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(unet_bin, connectivity=8)
+    if n <= 1:
+        return unet_bin
+    near_det = cv2.dilate(det, np.ones((near * 2 + 1, near * 2 + 1), np.uint8)) > 0
+    keep = np.ones(n, dtype=bool)
+    keep[0] = False
+    big = 0
+    dropped = 0
+    for i in range(1, n):
+        x, y, w_, h_, a = stats[i]
+        if a < min_area:
+            continue
+        big += 1
+        comp = labels[y:y + h_, x:x + w_] == i
+        if np.any(near_det[y:y + h_, x:x + w_][comp]):
+            continue
+        if float(det_prob[y:y + h_, x:x + w_][comp].max()) < min_prob:
+            keep[i] = False
+            dropped += 1
+    if big and dropped / float(big) > max_drop:
+        return unet_bin
+    if not dropped:
+        return unet_bin
+    return np.where(keep[labels], 255, 0).astype(np.uint8)
+
+
 def _fill_text_boxes(mask, max_side=220, max_area=24000, min_ratio=0.06):
     """把「小字块」的外接矩形填实。
 
@@ -315,70 +388,120 @@ def _match_offset(gray_a, gray_b, max_shift=12, step=4):
     return int(fine[1]), int(fine[2]), float(fine[0])
 
 
-def filter_unchanged_blocks(mask, img_bgr, ref_bgr, abs_thresh=12.0,
-                            rel=0.55, max_global=26.0, tol=2):
-    """只保留「译文页（上层图）确实改动过」的文字块。
+def _ink_map(gray):
+    """自适应二值化取墨线：只看「哪里有笔画」，不受整体黑度/亮度影响。"""
+    g = cv2.GaussianBlur(gray, (3, 3), 0)
+    t = cv2.adaptiveThreshold(g, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                              cv2.THRESH_BINARY_INV, 25, 12)
+    # 2x2 开运算去掉网点摩尔纹压出来的孤立小点
+    t = cv2.morphologyEx(t, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    return t
 
-    很多汉化版对气泡外的语气词、艺术字不做翻译，原样保留。
-    这些位置盖蒙版没有意义，还会因为两版扫描差异在成品上留下补丁痕迹。
-    做法：把上层图对齐到底图，逐块比较像素差异；几乎没变的块直接丢掉。
-    如果两版整体差异就很大（配对错了、整页重绘），则不做筛选，保持原样。
+
+def _stroke_radius(ink):
+    """笔画半宽（墨线内部到背景的中位距离），用来把倒角距离归一化。"""
+    dt = cv2.distanceTransform(ink, cv2.DIST_L2, 3)
+    vals = dt[ink > 0]
+    return float(np.median(vals)) if vals.size else 1.0
+
+
+def filter_unchanged_blocks(mask, img_bgr, ref_bgr, ratio=0.11, search=2,
+                            min_ink=80, ink_lo=0.5, ink_hi=2.0, max_drop=0.85):
+    """只保留「译文页（上层图）确实改过」的文字块。
+
+    很多汉化版对气泡外的语气词、艺术字不翻译，原样保留；这些位置盖蒙版
+    没有意义，还会把低画质的旧图贴到新图上，留下补丁痕。
+
+    为什么不比像素亮度：两版是同一页不同年份的扫描，黑度、网纹、压缩都不同，
+    整页到处都有几十级灰度的差，局部平均差根本分不开「字换了」和「扫描脏了」。
+
+    改比字形：两边各自自适应二值化成墨线，统计「这块里有多少墨点的 1 像素内
+    找不到对应的墨点」（错配比例）。
+      · 字没被改 → 笔画完全重合，错配比例 0~7%；
+      · 被翻译替换 → 笔画位置整体错开，错配比例 15~35%。
+    这个量只跟字形位置有关，跟整体黑度、网点、压缩噪声无关，所以旧图再脏也能判。
+
+    注意不能用「平均距离」：留有原文的拟声词笔画粗、气泡边框长，平均会被大量
+    贴合良好的边线拉低，反而把「换了字的气泡」判成没改，那就漏翻了。
+
+    :param ratio: 错配比例阈值，小于它判为「没改过」
+    :param search: 允许 ±search 像素的残余错位
+    :param min_ink: 墨点太少（很短的符号）判不准，一律保留
+    :param ink_lo/ink_hi: 两版墨量比超出这个范围视为可疑，保留
+    :param max_drop: 若超过这个比例的块都判为「没改」，多半是配对错了，不筛
     """
     if mask is None or img_bgr is None or ref_bgr is None:
         return mask
-    if img_bgr.shape[:2] != ref_bgr.shape[:2]:
-        ref_bgr = cv2.resize(ref_bgr, (img_bgr.shape[1], img_bgr.shape[0]))
-    ga = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    gb = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = mask.shape[:2]
+    if ref_bgr.shape[:2] != (h, w):
+        ref_bgr = cv2.resize(ref_bgr, (w, h), interpolation=cv2.INTER_AREA)
 
-    dx, dy, gdiff = _match_offset(ga, gb)
-    if gdiff > max_global:
-        # 两版整体差异过大：无法可靠判断，放弃筛选
+    ga = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    gb = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY)
+    ia, ib = _ink_map(ga), _ink_map(gb)
+    if ia.sum() < 1000 or ib.sum() < 1000:
         return mask
 
-    m = np.float32([[1, 0, dx], [0, 1, dy]])
-    gb_al = cv2.warpAffine(gb, m, (ga.shape[1], ga.shape[0]), borderValue=255)
-    diff = np.abs(ga - gb_al)
+    # 整页残余平移：在墨线图上找，比在灰度图上找更稳
+    dx, dy, _ = _match_offset(cv2.GaussianBlur(ia.astype(np.float32), (3, 3), 0),
+                              cv2.GaussianBlur(ib.astype(np.float32), (3, 3), 0),
+                              max_shift=16)
+    if dx or dy:
+        ib = cv2.warpAffine(ib, np.float32([[1, 0, dx], [0, 1, dy]]), (w, h),
+                            flags=cv2.INTER_NEAREST, borderValue=0)
 
-    # 以整页差异的中位数作基线：两版扫描/压缩不同会抬高基线，
-    # 只有「明显高于基线」的块才算真的被改过。
-    inner = diff[20:-20, 20:-20] if diff.shape[0] > 60 and diff.shape[1] > 60 else diff
-    med = float(np.median(inner))
-    if med > 18.0:
-        # 两版差异整体过大（不同扫描、整页重绘），无法可靠判断，保持原样
-        return mask
-    thr = max(abs_thresh, med * 1.8)
+    radius = max(0.6, (_stroke_radius(ia) + _stroke_radius(ib)) / 2.0)
+    tol = max(1.0, round(radius * 0.7, 1))  # 「算作贴合」的距离，随笔画粗细缩放
+    dta = cv2.distanceTransform((ia == 0).astype(np.uint8), cv2.DIST_L2, 3)
+    dtb = cv2.distanceTransform((ib == 0).astype(np.uint8), cv2.DIST_L2, 3)
+
     n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     if n <= 1:
         return mask
-    h, w = mask.shape[:2]
-    keep = np.zeros(n, dtype=bool)
-    bests = []
+
+    keep = np.ones(n, dtype=bool)
+    keep[0] = False  # 0 号是背景
+    judged = 0
+    dropped = 0
     for i in range(1, n):
         x, y, bw, bh, _ = stats[i]
-        x0, y0 = max(0, x - tol), max(0, y - tol)
-        x1, y1 = min(w, x + bw + tol), min(h, y + bh + tol)
-        if x1 <= x0 or y1 <= y0:
+        x1, y1 = min(w, x + bw), min(h, y + bh)
+        bw, bh = x1 - x, y1 - y
+        if bw < 6 or bh < 6:
             continue
-        roi = diff[y0:y1, x0:x1]
-        # 允许 ±tol 的残余错位，取最小差异
-        best = float(roi.mean())
-        for sy in range(-tol, tol + 1):
-            for sx in range(-tol, tol + 1):
-                if sx == 0 and sy == 0:
+        sub_a = ia[y:y1, x:x1] > 0
+        na = int(sub_a.sum())
+        nb = int((ib[y:y1, x:x1] > 0).sum())
+        if na < min_ink or nb < min_ink:
+            continue
+        dens = nb / float(na)
+        if dens < ink_lo or dens > ink_hi:
+            continue
+        judged += 1
+        best = 1.0
+        for sy in range(-search, search + 1):
+            for sx in range(-search, search + 1):
+                ys, xs = y + sy, x + sx
+                if ys < 0 or xs < 0 or ys + bh > h or xs + bw > w:
                     continue
-                ys0, xs0 = y0 + sy, x0 + sx
-                ys1, xs1 = ys0 + (y1 - y0), xs0 + (x1 - x0)
-                if ys0 < 0 or xs0 < 0 or ys1 > h or xs1 > w:
+                m = ib[ys:ys + bh, xs:xs + bw] > 0
+                if m.sum() < min_ink:
                     continue
-                v = float(diff[ys0:ys1, xs0:xs1].mean())
+                # 双向：本版有多少墨点在另一版找不到对应，取大的（宁严勿松）
+                da = float((dta[y:y1, x:x1][m] > tol).mean())
+                db = float((dtb[ys:ys + bh, xs:xs + bw][sub_a] > tol).mean())
+                v = max(da, db)
                 if v < best:
                     best = v
-        bests.append(best)
-        keep[i] = best >= thr
+        if best < ratio:
+            keep[i] = False
+            dropped += 1
 
-    # 整页几乎完全一致（同一批文件、配对搞错了）时不做筛选，保持原有行为
-    if bests and med < 0.5 and max(bests) < 8.0:
+    # 绝大多数块都「没改」：不像同一页，或整页未翻译，宁可全留
+    if os.environ.get("TEXTD_DEBUG"):
+        print("  [diff_gate] 判定了 %d 块，判为未改动 %d 块，tol=%.1f ratio=%.2f"
+              % (judged, dropped, tol, ratio))
+    if judged and dropped / float(judged) > max_drop:
         return mask
     return np.where(keep[labels], 255, 0).astype(np.uint8)
 
@@ -436,7 +559,14 @@ def merge_masks(unet_mask, det_prob, threshold=0.3, mode="union",
 
     if mode == "unet":
         return unet_bin
-    return cv2.bitwise_or(unet_bin, det)
+    unet_bin = _drop_unbacked_unet(unet_bin, det, det_prob)
+    merged = cv2.bitwise_or(unet_bin, det)
+    merged = _drop_no_ink(merged, img_bgr)
+    if diff_gate and ref_bgr is not None:
+        # UNet 的块并进来之后再筛一次：脸上/手臂上那种成片误检，
+        # 两版都一样、字根本没换，留着只会把旧图糊到新图上
+        merged = filter_unchanged_blocks(merged, img_bgr, ref_bgr)
+    return merged
 
 
 def text_mask_from_image(net, img_bgr, long_side=None, threshold=0.3, device=None,
