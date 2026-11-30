@@ -14,7 +14,7 @@
         <div style="border-radius: 5px 5px 0 0; text-align: center; background-color: #fbe2d1; font-size: 18px; padding: 2px 0;">
             功能区
         </div>
-        <el-tabs :tab-position="'left'" style="height: 800px;" ref="optionTabs">
+        <el-tabs :tab-position="'left'" style="height: calc(100vh - 70px); min-height: 520px;" ref="optionTabs">
             <el-tab-pane label="图片匹配">
                 <el-collapse>
                     <el-collapse-item title="功能简介" name="1">
@@ -81,13 +81,11 @@
                         <template slot="prepend">图片高度</template>
                     </el-input>
                     <br>
-                    <br>
-                    <div style="display: flex; flex-direction: row-reverse;">
+                    <div class="action-bar">
                         <el-button type="primary" size="small" @click="startMatch" :disabled="btnDisable">
                             开始特征匹配
                         </el-button>
-                        <el-button style="margin-right: 10px"
-                                   type="warning" size="small" @click="startMatch_2" :disabled="btnDisable">
+                        <el-button type="warning" size="small" @click="startMatch_2" :disabled="btnDisable">
                             文件名顺序匹配
                         </el-button>
                     </div>
@@ -107,123 +105,144 @@
                     <el-result icon="info" title="请先进行【图片匹配】" subTitle=""></el-result>
                 </div>
                 <div v-else>
-                    <el-switch v-model="config.maskUseCPU" active-text="使用CPU生成MASK"
-                               @change="saveConfig"></el-switch>
-                    <br>
-                    <el-switch v-model="config.textDetect" active-text="文字检测增强（AMD 显卡，补上气泡框外的文字）"
-                               @change="saveConfig"></el-switch>
-                    <div v-if="config.textDetect">
-                        <div style="color:#909399;font-size:12px;line-height:1.6;margin:4px 0 6px;">
-                            仅 AMD 显卡（DirectML 通道）启用；NVIDIA / CPU 环境会自动按原来的蒙版逻辑运行，<br>
-                            没有下载检测权重（weight_det/detect-20241225.ckpt）时同样自动回退。<br>
-                            检测固定用显卡，不受上面「使用CPU生成MASK」影响。
-                        </div>
-                        <el-select v-model="config.textDetectMode" size="small" style="width:300px;"
-                                   @change="saveConfig">
-                            <el-option label="并集：原模型 + 文字检测（推荐）" value="union"></el-option>
-                            <el-option label="仅文字检测（更精确，气泡底可能露底图）" value="detect"></el-option>
-                            <el-option label="仅原模型（改造前的行为）" value="unet"></el-option>
-                        </el-select>
-                        <el-input v-model.number="config.textDetectThreshold" type="number" step="0.05"
-                                  size="small" style="width:160px;" @blur="saveConfig">
-                            <template slot="prepend">检测阈值</template>
+                    <div class="section-title">蒙版与对齐</div>
+                    <div class="opt-row">
+                        <el-switch v-model="config.maskUseCPU" @change="saveConfig"></el-switch>
+                        <span class="opt-label">使用 CPU 生成 MASK</span>
+                    </div>
+                    <div class="opt-row">
+                        <el-switch v-model="config.cv2Align" @change="saveConfig"></el-switch>
+                        <span class="opt-label">对齐图层用 cv2（关掉则用 PS 对齐）</span>
+                    </div>
+                    <div class="opt-line">
+                        <el-input v-model="config.maskTempDir" size="small" style="width:100%;"
+                                  placeholder="默认在 temp_mask" @blur="saveConfig">
+                            <template slot="prepend">MASK 临时目录</template>
                         </el-input>
-                        <br>
-                        <el-switch v-model="config.textDetectDiffGate"
-                                   active-text="跳过译文页没改动的区域（气泡外未翻译的语气词、艺术字）"
-                                   @change="saveConfig"></el-switch>
-                        <div style="color:#909399;font-size:12px;line-height:1.6;margin:2px 0 0;">
-                            对比上层图逐块判断字形有没有被换过（只看笔画位置，不看黑度），
-                            所以上层图是多年前的旧扫描、画质更差也不影响判断。
-                            若两版整体差异过大（配对错误、整页重绘）会自动放弃筛选，退回原行为。
+                    </div>
+
+                    <div class="section-title">
+                        <span>文字检测增强</span>
+                        <el-tag size="mini" type="warning" effect="plain">仅 AMD 显卡</el-tag>
+                    </div>
+                    <div class="opt-row">
+                        <el-switch v-model="config.textDetect" @change="saveConfig"></el-switch>
+                        <span class="opt-label">启用 <span class="opt-sub">补气泡框外的文字</span></span>
+                        <el-tooltip placement="top" popper-class="ui-tip"
+                                    content="仅 AMD 显卡（DirectML）可用；NVIDIA/CPU 或缺检测权重时自动按原蒙版逻辑运行。检测固定走显卡，不受「使用 CPU 生成 MASK」影响。">
+                            <i class="el-icon-info opt-info"></i>
+                        </el-tooltip>
+                    </div>
+                    <div class="opt-indent" v-if="config.textDetect">
+                        <div class="opt-line">
+                            <el-select v-model="config.textDetectMode" size="small" style="width:100%;"
+                                       @change="saveConfig">
+                                <el-option label="并集：原模型 + 文字检测（推荐）" value="union"></el-option>
+                                <el-option label="仅文字检测（更精确，气泡底可能露底图）" value="detect"></el-option>
+                                <el-option label="仅原模型（改造前的行为）" value="unet"></el-option>
+                            </el-select>
                         </div>
-                        <br>
-                        <el-switch v-model="config.textDetectSpeck"
-                                   active-text="清掉看不清的碎块（黑头发、网点的疙瘩）"
-                                   @change="saveConfig"></el-switch>
-                        <div style="color:#909399;font-size:12px;line-height:1.6;margin:2px 0 0;">
-                            只丢两类：块里挑不出任何笔画（平滑暗部/高光），
-                            以及整页全屏看时最长边不到 9 像素的疙瘩。<br>
-                            怀疑误伤了很小的字，可以关掉这项。
+                        <div class="opt-line">
+                            <el-input v-model.number="config.textDetectThreshold" type="number" step="0.05"
+                                      size="small" style="width:150px;" @blur="saveConfig">
+                                <template slot="prepend">阈值</template>
+                            </el-input>
+                            <span class="opt-inline-hint">低更激进 / 高更保守</span>
+                            <el-tooltip placement="top" popper-class="ui-tip"
+                                        content="检测置信度阈值，默认 0.3。调低（0.2）会多盖，调高（0.5）可能漏盖。">
+                                <i class="el-icon-info opt-info"></i>
+                            </el-tooltip>
+                        </div>
+                        <div class="opt-row">
+                            <el-switch v-model="config.textDetectDiffGate" @change="saveConfig"></el-switch>
+                            <span class="opt-label">跳过译文页没改动的区域</span>
+                            <el-tooltip placement="top" popper-class="ui-tip"
+                                        content="气泡外未翻译的语气词、艺术字不盖蒙版。逐块比字形（不看黑度），旧图再糊也能判；两版配不上时自动放弃筛选，退回原行为。">
+                                <i class="el-icon-info opt-info"></i>
+                            </el-tooltip>
+                        </div>
+                        <div class="opt-row">
+                            <el-switch v-model="config.textDetectSpeck" @change="saveConfig"></el-switch>
+                            <span class="opt-label">清掉看不清的碎块</span>
+                            <el-tooltip placement="top" popper-class="ui-tip"
+                                        content="挑不出笔画（平滑暗部/高光）或整页全屏看不足 9 像素的疙瘩不盖蒙版。误伤了很小的字就关掉这项。">
+                                <i class="el-icon-info opt-info"></i>
+                            </el-tooltip>
                         </div>
                     </div>
-                    <br>
-                    <el-switch v-model="config.cv2Align" active-text="对齐图层使用cv2而不是ps"
-                               @change="saveConfig"></el-switch>
-                    <br>
-                    <el-input v-model.number="config.maskTempDir" size="small" style="width:360px;"
-                              placeholder="默认在temp_mask" @blur="saveConfig">
-                        <template slot="prepend">MASK临时存储文件夹</template>
-                    </el-input>
-                    <div>
-                        <el-switch v-model="config.autoGray" active-text="识别黑白图并转灰度"
-                                   @change="saveConfig"></el-switch>
+
+                    <div class="section-title">上层图处理</div>
+                    <div class="opt-row">
+                        <el-switch v-model="config.autoGray" @change="saveConfig"></el-switch>
+                        <span class="opt-label">识别黑白图并转灰度</span>
                     </div>
-                    <div>
-                        <el-switch v-model="config.autoColor" active-text="尝试自动矫正颜色"
-                                   @change="saveConfig"></el-switch>
+                    <div class="opt-row">
+                        <el-switch v-model="config.autoColor" @change="saveConfig"></el-switch>
+                        <span class="opt-label">尝试自动矫正颜色</span>
                     </div>
-                    <div>
-                        <el-switch v-model="config.blurFilter" active-text="上层图片表面模糊"
-                                   @change="saveConfig"></el-switch>
+                    <div class="opt-row">
+                        <el-switch v-model="config.blurFilter" @change="saveConfig"></el-switch>
+                        <span class="opt-label">上层图片表面模糊</span>
                     </div>
-                    <div v-if="config.blurFilter">
+                    <div class="opt-line" v-if="config.blurFilter" style="padding-left:12px;">
                         <el-input v-model.number="config.blurFilterRadius" step="0.1" type="number" size="small"
-                                  style="width:120px;" @blur="saveConfig">
+                                  style="width:130px;" @blur="saveConfig">
                             <template slot="prepend">半径</template>
                         </el-input>
                         <el-input v-model.number="config.blurFilterThreshold" step="0.1" type="number" size="small"
-                                  style="width:120px;" @blur="saveConfig">
+                                  style="width:130px;" @blur="saveConfig">
                             <template slot="prepend">阈值</template>
                         </el-input>
-                        <br>
                     </div>
-                    <el-switch v-model="config.colorLv" active-text="修改上层图片色阶"
-                               @change="saveConfig"></el-switch>
-                    <br>
-                    <div style="margin-left: 5px;" v-if="config.colorLv">
-                        <el-input v-model.number="config.colorLvBlack" size="small" style="width:150px;"
+                    <div class="opt-row">
+                        <el-switch v-model="config.colorLv" @change="saveConfig"></el-switch>
+                        <span class="opt-label">修改上层图片色阶</span>
+                    </div>
+                    <div class="opt-line" v-if="config.colorLv" style="padding-left:12px;">
+                        <el-input v-model.number="config.colorLvBlack" size="small" style="width:130px;"
                                   @blur="saveConfig">
                             <template slot="prepend">黑场</template>
                         </el-input>
-                        <el-input v-model.number="config.colorLvWhite" size="small" style="width:150px;"
+                        <el-input v-model.number="config.colorLvWhite" size="small" style="width:130px;"
                                   @blur="saveConfig">
                             <template slot="prepend">白场</template>
                         </el-input>
                         <el-input v-model.number="config.colorLvGray" step="0.1" type="number" size="small"
-                                  style="width:150px;" @blur="saveConfig">
+                                  style="width:130px;" @blur="saveConfig">
                             <template slot="prepend">灰场</template>
                         </el-input>
-                        <br>
                     </div>
-                    <div>
-                        <el-switch v-model="config.USMFilter" active-text="上层图片USM锐化"
-                                   @change="saveConfig"></el-switch>
+                    <div class="opt-row">
+                        <el-switch v-model="config.USMFilter" @change="saveConfig"></el-switch>
+                        <span class="opt-label">上层图片 USM 锐化</span>
                     </div>
-                    <div v-if="config.USMFilter">
-                        <el-input v-model.number="config.USMFilterQuantity" size="small" style="width:120px;"
+                    <div class="opt-line" v-if="config.USMFilter" style="padding-left:12px;">
+                        <el-input v-model.number="config.USMFilterQuantity" size="small" style="width:118px;"
                                   @blur="saveConfig">
                             <template slot="prepend" style="padding: 0 5px;">数量</template>
                         </el-input>
                         <el-input v-model.number="config.USMFilterRadius" step="0.1" type="number" size="small"
-                                  style="width:120px;" @blur="saveConfig">
+                                  style="width:118px;" @blur="saveConfig">
                             <template slot="prepend">半径</template>
                         </el-input>
                         <el-input v-model.number="config.USMFilterThreshold" step="0.1" type="number" size="small"
-                                  style="width:120px;" @blur="saveConfig">
+                                  style="width:118px;" @blur="saveConfig">
                             <template slot="prepend">阈值</template>
                         </el-input>
                     </div>
-                    <div>
-                        <el-switch v-model="config.filterOnlySelection" active-text="仅对气泡框外应用滤镜" @change="saveConfig"></el-switch>
+                    <div class="opt-row">
+                        <el-switch v-model="config.filterOnlySelection" @change="saveConfig"></el-switch>
+                        <span class="opt-label">仅对气泡框外应用滤镜</span>
                     </div>
-                    <div>
-                        <el-switch v-model="config.selectionOperate" active-text="对蒙版选区收缩羽化"
-                                   @change="saveConfig"></el-switch>
+
+                    <div class="section-title">蒙版与保存</div>
+                    <div class="opt-row">
+                        <el-switch v-model="config.selectionOperate" @change="saveConfig"></el-switch>
+                        <span class="opt-label">对蒙版选区收缩羽化</span>
                     </div>
-                    <div v-if="config.selectionOperate">
+                    <div class="opt-line" v-if="config.selectionOperate" style="padding-left:12px;">
                         <el-input v-model.number="config.selectionContract" step="1" size="small" type="number"
-                                  style="width:120px;" @blur="saveConfig">
+                                  style="width:130px;" @blur="saveConfig">
                             <template slot="prepend" style="padding: 0 5px;">收缩</template>
                         </el-input>
                         <el-input v-model.number="config.selectionFeather" step="1" size="small" type="number"
@@ -231,25 +250,26 @@
                             <template slot="prepend">羽化(彩图)</template>
                         </el-input>
                     </div>
-                    <div>
-                        <el-switch v-model="config.UseAction" active-text="保存前执行动作" @change="saveConfig"></el-switch>
+                    <div class="opt-row">
+                        <el-switch v-model="config.UseAction" @change="saveConfig"></el-switch>
+                        <span class="opt-label">保存前执行 PS 动作</span>
                     </div>
-                    <div v-if="config.UseAction">
+                    <div class="opt-line" v-if="config.UseAction" style="padding-left:12px;">
                         <el-input v-model="config.UseActionGroup" size="small" style="width:150px;"
                                   placeholder="动作所在分组" @blur="saveConfig">
                         </el-input>
-                        <span>—</span>
+                        <span class="opt-inline-hint">—</span>
                         <el-input v-model="config.UseActionName" size="small" style="width:150px;"
                                   placeholder="动作名" @blur="saveConfig">
                         </el-input>
                     </div>
-                    <br><br>
-                    <div style="display: flex; flex-direction: row-reverse;">
+
+                    <div class="action-bar">
                         <el-button type="primary" size="small" @click="startPS" :disabled="btnDisable">
                             发送任务到PS
                         </el-button>
                         <el-button type="warning" size="small" @click="chooseOneDialogShow = true"
-                                   :disabled="btnDisable" style="margin-right: 10px;">
+                                   :disabled="btnDisable">
                             选一张试试
                         </el-button>
                     </div>
@@ -276,7 +296,7 @@
                         <el-switch v-model="config.remain_ext" active-text="保留源图片的拓展名"
                                    @change="saveConfig"></el-switch>
                     </div>
-                    <div style="display: flex; flex-direction: row-reverse;">
+                    <div class="action-bar">
                         <el-button type="primary" size="small" @click="startRename" :disabled="btnDisable">
                             发送任务
                         </el-button>
@@ -370,13 +390,12 @@
                                   placeholder="动作名" @blur="saveConfig">
                         </el-input>
                     </div>
-                    <br><br>
-                    <div style="display: flex; flex-direction: row-reverse;">
+                    <div class="action-bar">
                         <el-button type="primary" size="small" @click="startPS2" :disabled="btnDisable">
                             发送任务到PS
                         </el-button>
                         <el-button type="warning" size="small" @click="chooseOneDialogShow = true"
-                                   :disabled="btnDisable" style="margin-right: 10px;">
+                                   :disabled="btnDisable">
                             选一张试试
                         </el-button>
                     </div>
@@ -482,8 +501,7 @@
                                   placeholder="动作名" @blur="saveConfig">
                         </el-input>
                     </div>
-                    <br><br>
-                    <div style="display: flex; flex-direction: row-reverse;">
+                    <div class="action-bar">
                         <el-button type="primary" size="small" @click="startPS4" :disabled="btnDisable">
                             发送任务到PS
                         </el-button>
@@ -532,7 +550,7 @@
                         </el-slider>
                         <span style="margin-left: 10px;">{{ config.jpg_quality }}</span>
                     </div>
-                    <div style="display: flex; flex-direction: row-reverse;">
+                    <div class="action-bar">
                         <el-button type="primary" size="small" @click="startPS5" :disabled="btnDisable">
                             发送任务到PS
                         </el-button>
