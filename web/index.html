@@ -179,6 +179,18 @@
                     <div class="opt-row">
                         <el-switch v-model="config.autoColor" @change="saveConfig"></el-switch>
                         <span class="opt-label">尝试自动矫正颜色</span>
+                        <el-tooltip popper-class="ui-tip" placement="right"
+                                    content="整页直方图匹配：把旧译文页的整体明暗、分布对齐到新版底图。">
+                            <i class="el-icon-info tip-icon"></i>
+                        </el-tooltip>
+                    </div>
+                    <div class="opt-row">
+                        <el-switch v-model="config.toneAlign" @change="saveConfig"></el-switch>
+                        <span class="opt-label">译文块逐块对齐底色</span>
+                        <el-tooltip popper-class="ui-tip" placement="right"
+                                    content="整页匹配只能给一个平均解。这一项按每个文字块，把它周围的纸白、暖冷色偏压到底图同一位置，消除合成后「一块灰底/黄底」的补丁感。旧图偏黄、偏暗、有暗角时最明显。">
+                            <i class="el-icon-info tip-icon"></i>
+                        </el-tooltip>
                     </div>
                     <div class="opt-row">
                         <el-switch v-model="config.blurFilter" @change="saveConfig"></el-switch>

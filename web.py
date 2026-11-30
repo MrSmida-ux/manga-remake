@@ -331,6 +331,7 @@ def start_ps_task(param, task_id):
                                      filter_blur=filter_blur,
                                      cv2_align=cv2_align,
                                      color_align=color_align,
+                                     tone_align=config.get('toneAlign', True),
                                      filter_sharp=filter_sharp,
                                      selection_contract=selection_contract,
                                      selection_feather=selection_feather,

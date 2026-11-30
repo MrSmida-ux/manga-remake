@@ -33,6 +33,7 @@ new Vue({
       maskTempDir: '',
       autoGray: true,
       autoColor: true,
+      toneAlign: true,
       colorLv: false,
       colorLvBlack: 12,
       colorLvWhite: 230,

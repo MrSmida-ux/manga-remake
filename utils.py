@@ -69,6 +69,20 @@ def cv2_imread_unicode(file_path, flags=cv2.IMREAD_COLOR):
         return None
 
 
+def cv2_imwrite_unicode(file_path, img):
+    """解决 cv2.imwrite 无法写入中文路径的问题"""
+    try:
+        ext = os.path.splitext(file_path)[1] or '.png'
+        ok, buf = cv2.imencode(ext, img)
+        if not ok:
+            return False
+        buf.tofile(file_path)
+        return True
+    except Exception as e:
+        print(f"写入图片失败 {file_path}: {e}")
+        return False
+
+
 def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.5,
                        detector=None, detect_cfg=None, ref_path=None):
     """单图推理并保存掩码
@@ -213,7 +227,7 @@ def load_white_to_selection(ps_app):
 
 
 def ps_auto_composite_layers(bg_img_path, top_img_path, mask_img_path, save_psd_path, auto_gray=False, cv2_align=True,
-                             color_align=True, color_level=None, filter_blur=None, filter_sharp=None,
+                             color_align=True, tone_align=True, color_level=None, filter_blur=None, filter_sharp=None,
                              filter_only_selection=False, selection_contract=0, selection_feather=0, do_action=None):
     """
 
@@ -267,6 +281,15 @@ def ps_auto_composite_layers(bg_img_path, top_img_path, mask_img_path, save_psd_
         temp_align_res = align_image_color_v2(top_img_path, bg_img_path)
         if temp_align_res:
             top_img_path = temp_align_res
+    # 块内色调对齐：整页匹配只能给平均解，旧图每块周围的地色仍会偏，
+    # 这里按蒙版块把纸白/色偏压到底图该块周边，消除「一块灰底/黄底」的补丁感
+    if tone_align and mask_img_path is not None:
+        try:
+            tone_res = match_color_to_base(top_img_path, bg_img_path, mask_img_path)
+            if tone_res:
+                top_img_path = tone_res
+        except Exception as e:
+            print(f'块内色调对齐失败，跳过：{e}')
     with Session() as ps_:
         desc = ps_.ActionDescriptor
         desc.putPath(ps_.app.charIDToTypeID("null"), top_img_path)
@@ -816,7 +839,7 @@ def align_images(
     os.makedirs(output_dir, exist_ok=True)
     output_path = os.path.join(output_dir, f"{base_name}_aligned.png")
 
-    success = cv2.imwrite(output_path, aligned)
+    success = cv2_imwrite_unicode(output_path, aligned)
     if not success:
         if print_log:
             print(f"保存失败：{output_path}")
@@ -856,7 +879,7 @@ def align_image_color(source_path, reference_path, output_dir="temp_align", ):
     # _, matched = cv2.threshold(matched, 250, 255, cv2.THRESH_TRUNC)
     output_path = os.path.join(output_dir, os.path.splitext(os.path.basename(source_path))[0] + '_colored.png')
     # 5. 保存结果
-    cv2.imwrite(output_path, matched)
+    cv2_imwrite_unicode(output_path, matched)
     return output_path
 
 
@@ -896,11 +919,24 @@ def align_image_color_v2(source_path, reference_path, output_dir="temp_align"):
         # 转回 BGR
         matched = cv2.cvtColor(matched_lab, cv2.COLOR_LAB2BGR)
     else:
-        # --- 黑白模式：直接匹配 ---
-        # 确保转为单通道处理
+        # --- 黑白模式：只匹配明暗，但保留底图的纸张色偏 ---
+        # 老图大多是纯灰度扫描，若直接输出灰度，贴到偏暖/偏冷的底图上时
+        # 蒙版区一定发灰（冷暖对不上）。这里把亮度用匹配后的值，
+        # 色度整体补上底图纸色的偏移，让蒙版区与底图同色温。
         src_gray = cv2.cvtColor(src_img, cv2.COLOR_BGR2GRAY)
         ref_gray = cv2.cvtColor(ref_img, cv2.COLOR_BGR2GRAY)
-        matched = exposure.match_histograms(src_gray, ref_gray)
+        lum = np.clip(exposure.match_histograms(src_gray, ref_gray), 0, 255).astype(np.uint8)
+        ref_lab = cv2.cvtColor(ref_img, cv2.COLOR_BGR2LAB).astype(np.float32)
+        paper = ref_gray > 200
+        if paper.sum() > 500:
+            d_ab = ref_lab[:, :, 1:][paper].mean(0) - 128.0
+        else:
+            d_ab = np.zeros(2, np.float32)
+        d_ab = np.clip(d_ab, -12, 12)          # 只补轻微色偏，别把黑白页染黄
+        lab = np.dstack([lum,
+                         np.full_like(lum, 128 + d_ab[0], dtype=np.uint8),
+                         np.full_like(lum, 128 + d_ab[1], dtype=np.uint8)])
+        matched = cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
 
     # 3. 数据类型转换
     matched = np.clip(matched, 0, 255).astype(np.uint8)
@@ -910,8 +946,139 @@ def align_image_color_v2(source_path, reference_path, output_dir="temp_align"):
     output_path = os.path.join(output_dir, file_name)
 
     # 5. 保存结果
-    cv2.imwrite(output_path, matched)
+    cv2_imwrite_unicode(output_path, matched)
     return os.path.abspath(os.path.normpath(output_path))
+
+
+def _paper_of(img_gray, need=300, lo=70, hi=99):
+    """估一块区域的纸白与墨黑（分位数，抗噪）"""
+    v = img_gray.reshape(-1)
+    if v.size < need:
+        return None, None
+    return float(np.percentile(v, hi)), float(np.percentile(v, 2))
+
+
+def match_color_to_base(top_path, bg_path, mask_path, out_dir='temp_align', strength=1.0):
+    """把上层图（旧汉化页）在**文字块内部**的色调压到底图（新版）同位置。
+
+    为什么不能只靠整体直方图匹配：
+      旧图整页的纸白、墨黑能对上，但每块文字周围的地（网点浓度、纸色、
+      局部明暗）是空间不均匀的。整页匹配只能给一个平均解，蒙版区合成后
+      仍会显出「一块灰底」。这里按蒙版连通块逐块对齐：
+
+        - 纸白按块等比例缩放到底图该块外圈（环带）的纸白
+          → 气泡底、字周围的底色与周边一致，看不出补丁
+        - 色度取环带底图的色偏（暖/冷），补到上层的中性像素上
+          → 旧图被转成纯灰度、贴到暖白底图上发灰的问题
+
+    只改蒙版块内部，块外原样返回；边界做 2px 羽化，避免硬边。
+
+    :param strength: 0~1，对齐强度；1 完全对齐，0 相当于不改
+    """
+    if not (top_path and bg_path and mask_path):
+        return top_path
+    top = cv2_imread_unicode(top_path, cv2.IMREAD_COLOR)
+    bg = cv2_imread_unicode(bg_path, cv2.IMREAD_COLOR)
+    mask = cv2_imread_unicode(mask_path, cv2.IMREAD_GRAYSCALE)
+    if top is None or bg is None or mask is None:
+        return top_path
+    h, w = bg.shape[:2]
+    if top.shape[:2] != (h, w):
+        # 尺寸不一致说明还没做几何对齐，此时不该动上层图（会改变贴图尺寸）
+        return top_path
+    if mask.shape[:2] != (h, w):
+        mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+    m = (mask > 127).astype(np.uint8)
+    if m.sum() < 500:
+        return top_path
+
+    gtop = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY)
+    gbg = cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY)
+    ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
+    ring = cv2.dilate(m, ring_k) - m            # 块外一圈，用来取「周围的地」
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    if n <= 1:
+        return top_path
+
+    # 底图环带的纸白/墨黑（整页参考，块太小取不到时兜底）
+    W_bg_all, K_bg_all = _paper_of(gbg[ring > 0])
+    # 底图环带色度（LAB 的 a/b，纸色偏暖/偏冷）
+    bg_lab = cv2.cvtColor(bg, cv2.COLOR_BGR2LAB).astype(np.float32)
+    top_lab = cv2.cvtColor(top, cv2.COLOR_BGR2LAB).astype(np.float32)
+    out = top.astype(np.float32)
+    out_lab = top_lab.copy()
+    touched = np.zeros((h, w), bool)
+
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if area < 800:
+            continue
+        sub = labels[y:y + bh, x:x + bw] == i
+        if sub.sum() < 500:
+            continue
+        blk = gtop[y:y + bh, x:x + bw]
+        # 纸像素用相对阈值（整块偏暗时也能取到）
+        thr = max(120.0, float(np.percentile(blk[sub], 80)) * 0.92)
+        sub_paper = sub & (blk > thr)
+        if sub_paper.sum() < 80:            # 块里几乎没有纸（满字/黑底），跳过
+            continue
+        W_t, _ = _paper_of(blk[sub_paper])
+        # 环带：只取同一块附近的地
+        pad = 20
+        y0, x0 = max(0, y - pad), max(0, x - pad)
+        y1, x1 = min(h, y + bh + pad), min(w, x + bw + pad)
+        near = ring[y0:y1, x0:x1] > 0
+        gb_n = gbg[y0:y1, x0:x1]
+        # 环带里的纸也用相对阈值
+        nv = gb_n[near]
+        if nv.size > 100:
+            near_paper = near & (gb_n > max(120.0, float(np.percentile(nv, 80)) * 0.92))
+        else:
+            near_paper = near
+        W_b, K_b = _paper_of(gb_n[near_paper])
+        if W_b is None or W_t is None or W_t < 100:
+            W_b, K_b = W_bg_all, K_bg_all
+        if not W_b or not W_t:
+            continue
+        # 只做白场等比例缩放：纸白对齐，黑场本来就接近，不用平移（避免字发灰）
+        scale = float(np.clip(W_b / W_t, 0.68, 1.55))
+        scale = 1.0 + (scale - 1.0) * float(np.clip(strength, 0, 1))
+        out[y:y + bh, x:x + bw][sub] *= scale
+
+        # 色度：环带底图的纸色 a/b
+        if near_paper.sum() > 300:
+            ab_b = bg_lab[y0:y1, x0:x1, 1:][near_paper].mean(0)
+            sub_px = top_lab[y:y + bh, x:x + bw, 1:][sub_paper]
+            ab_t = sub_px.mean(0)
+            sat_t = float(np.abs(sub_px - 128).max(axis=1).mean())
+            sat_std = float(sub_px.std(axis=0).max())
+            # 近似中性（整体偏色但颜色单一）→ 拉回中性再继承底图色偏；
+            # 真彩色内容（块内 a/b 离散大）→ 不动，避免毁彩页
+            if sat_t < 10.0 or sat_std < 7.0:
+                d_ab = (ab_b - ab_t) * float(np.clip(strength, 0, 1))
+                d_ab = np.clip(d_ab, -12, 12)
+                out_lab[y:y + bh, x:x + bw, 1][sub] += d_ab[0]
+                out_lab[y:y + bh, x:x + bw, 2][sub] += d_ab[1]
+        touched[y:y + bh, x:x + bw] |= sub
+
+    if not touched.any():
+        return top_path
+    # RGB 结果 + LAB 色度修正合并
+    res = np.clip(out, 0, 255).astype(np.uint8)
+    res_lab = cv2.cvtColor(res, cv2.COLOR_BGR2LAB).astype(np.float32)
+    res_lab[touched, 1] = out_lab[touched, 1]
+    res_lab[touched, 2] = out_lab[touched, 2]
+    res = cv2.cvtColor(np.clip(res_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    # 边界羽化 2px：在蒙版边缘把修正结果与原图混合，避免块边出现台阶
+    soft = cv2.GaussianBlur(m.astype(np.float32) * 255, (0, 0), 1.2)[:, :, None] / 255.0
+    res = (res.astype(np.float32) * soft + top.astype(np.float32) * (1 - soft))
+    res = np.clip(res, 0, 255).astype(np.uint8)
+
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, os.path.splitext(os.path.basename(top_path))[0] + '_tone.png')
+    cv2.imencode('.png', res)[1].tofile(out_path)
+    return os.path.abspath(os.path.normpath(out_path))
 
 
 def psd_to_png(psd_path, out__dir='PNG', compression=9):
