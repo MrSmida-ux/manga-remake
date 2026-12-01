@@ -136,10 +136,12 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
             cfg = detect_cfg or {}
             bgr = np.asarray(img)[:, :, ::-1].copy()   # PIL(RGB) -> BGR
             ref_bgr = None
-            if ref_path and cfg.get('diff_gate', True):
+            if ref_path and (cfg.get('diff_gate', True) or cfg.get('ref_detect', True)):
                 ref_img = cv2.imdecode(np.fromfile(ref_path, dtype=np.uint8), cv2.IMREAD_COLOR)
                 if ref_img is not None:
-                    ref_bgr = ref_img
+                    # 先对齐到生肉页：合成阶段 warp 译文页用的就是同一套变换，
+                    # 检测必须在新图层坐标系里做，否则只在上层出现的字块会偏几像素
+                    ref_bgr = align_layer_to_base(ref_img, bgr)
             merged = text_mask_from_image(
                 detector, bgr,
                 long_side=cfg.get('long_side'),
@@ -852,6 +854,36 @@ def align_images(
     return os.path.abspath(os.path.normpath(output_path))
 
 
+def align_layer_to_base(top_bgr, base_bgr, min_good_matches: int = 100):
+    """把上层译文页对齐到生肉页坐标系（内存版 align_images）。
+
+    合成时 ps_auto_composite_layers 会把上层图 warp 到生肉页；掩码里的译文页检测
+    必须用同一个变换，否则只在上层页出现的文字块会落在生肉页的旧坐标上，偏几像素。
+    对齐失败时退回等比缩放（旧行为）。
+    """
+    if top_bgr is None or base_bgr is None:
+        return top_bgr
+    h, w = base_bgr.shape[:2]
+    if top_bgr.shape[:2] == (h, w):
+        return top_bgr
+    resized = cv2.resize(top_bgr, (w, h), interpolation=cv2.INTER_AREA)
+    try:
+        ref_gray = cv2.cvtColor(base_bgr, cv2.COLOR_BGR2GRAY)
+        img_gray = cv2.cvtColor(top_bgr, cv2.COLOR_BGR2GRAY)
+        ok, good, src_pts, dst_pts = find_good_matches(ref_gray, img_gray,
+                                                       min_good_matches=min_good_matches)
+        if not ok:
+            return resized
+        H, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
+        if H is None or mask is None or mask.sum() / len(good) < 0.5:
+            return resized
+        return cv2.warpPerspective(top_bgr, H, (w, h),
+                                   borderMode=cv2.BORDER_CONSTANT,
+                                   borderValue=(255, 255, 255))
+    except Exception:
+        return resized
+
+
 def align_image_color(source_path, reference_path, output_dir="temp_align", ):
     """
     将 source 图像的色彩/色调对齐到 reference 图像。
@@ -952,26 +984,25 @@ def align_image_color_v2(source_path, reference_path, output_dir="temp_align"):
     return os.path.abspath(os.path.normpath(output_path))
 
 
-def _paper_of(img_gray, need=300, lo=70, hi=99):
-    """估一块区域的纸白与墨黑（分位数，抗噪）"""
-    v = img_gray.reshape(-1)
-    if v.size < need:
-        return None, None
-    return float(np.percentile(v, hi)), float(np.percentile(v, 2))
-
-
 def match_color_to_base(top_path, bg_path, mask_path, out_dir='temp_align', strength=1.0):
-    """把上层图（旧汉化页）在**文字块内部**的色调压到底图（新版）同位置。
+    """把上层图（旧汉化页）在**文字块内部**的纸白压到底图（新版）同位置。
 
     为什么不能只靠整体直方图匹配：
-      旧图整页的纸白、墨黑能对上，但每块文字周围的地（网点浓度、纸色、
-      局部明暗）是空间不均匀的。整页匹配只能给一个平均解，蒙版区合成后
-      仍会显出「一块灰底」。这里按蒙版连通块逐块对齐：
+      旧图整页的纸白、墨黑能对上，但每块文字周围的纸色、网点浓度是空间
+      不均匀的。整页匹配只能给一个平均解，蒙版区合成后仍会显出「一块灰底」。
 
-        - 纸白按块等比例缩放到底图该块外圈（环带）的纸白
-          → 气泡底、字周围的底色与周边一致，看不出补丁
-        - 色度取环带底图的色偏（暖/冷），补到上层的中性像素上
-          → 旧图被转成纯灰度、贴到暖白底图上发灰的问题
+    判据：
+      - 目标取**同一位置底图块内**的纸白中位，不取块外环带。环带压在黑色
+        网点/深色画面上时会把墨当成纸（实测把白色气泡算成 175 级），而同一
+        页的底图块内纸白才是这块该有的底色。
+      - 纸像素取块内偏亮的上 20%（相对阈值），原文/译文笔画的位置差异不会
+        把纸白中位带偏。
+      - 只做白场等比缩放（黑场不动 → 字不会发灰）；块内近似中性才补底图
+        色偏，避免毁彩页。
+      - 纸白 <190 的块视为压在深色画面上的字，跳过。
+      - 对齐纸白后，块内再按「与底图的差异」做门控：差异大的地方（译文笔画、
+        擦除后的白）保留上层，差异小的地方（网点、背景线）直接用底图像素。
+        旧页网点更糊、灰度也偏，只对纸白的话块内外的纹理接缝仍在。
 
     只改蒙版块内部，块外原样返回；边界做 2px 羽化，避免硬边。
 
@@ -996,20 +1027,16 @@ def match_color_to_base(top_path, bg_path, mask_path, out_dir='temp_align', stre
 
     gtop = cv2.cvtColor(top, cv2.COLOR_BGR2GRAY)
     gbg = cv2.cvtColor(bg, cv2.COLOR_BGR2GRAY)
-    ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
-    ring = cv2.dilate(m, ring_k) - m            # 块外一圈，用来取「周围的地」
     n, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
     if n <= 1:
         return top_path
 
-    # 底图环带的纸白/墨黑（整页参考，块太小取不到时兜底）
-    W_bg_all, K_bg_all = _paper_of(gbg[ring > 0])
-    # 底图环带色度（LAB 的 a/b，纸色偏暖/偏冷）
     bg_lab = cv2.cvtColor(bg, cv2.COLOR_BGR2LAB).astype(np.float32)
     top_lab = cv2.cvtColor(top, cv2.COLOR_BGR2LAB).astype(np.float32)
     out = top.astype(np.float32)
     out_lab = top_lab.copy()
     touched = np.zeros((h, w), bool)
+    k = float(np.clip(strength, 0, 1))
 
     for i in range(1, n):
         x, y, bw, bh, area = stats[i]
@@ -1018,59 +1045,70 @@ def match_color_to_base(top_path, bg_path, mask_path, out_dir='temp_align', stre
         sub = labels[y:y + bh, x:x + bw] == i
         if sub.sum() < 500:
             continue
-        blk = gtop[y:y + bh, x:x + bw]
-        # 纸像素用相对阈值（整块偏暗时也能取到）
-        thr = max(120.0, float(np.percentile(blk[sub], 80)) * 0.92)
-        sub_paper = sub & (blk > thr)
-        if sub_paper.sum() < 80:            # 块里几乎没有纸（满字/黑底），跳过
+        blk_t = gtop[y:y + bh, x:x + bw]
+        blk_b = gbg[y:y + bh, x:x + bw]
+        thr_t = max(120.0, float(np.percentile(blk_t[sub], 80)) * 0.92)
+        paper_t = sub & (blk_t > thr_t)
+        thr_b = max(120.0, float(np.percentile(blk_b[sub], 80)) * 0.92)
+        paper_b = sub & (blk_b > thr_b)
+        if paper_t.sum() < 80 or paper_b.sum() < 80:
             continue
-        W_t, _ = _paper_of(blk[sub_paper])
-        # 环带：只取同一块附近的地
-        pad = 20
-        y0, x0 = max(0, y - pad), max(0, x - pad)
-        y1, x1 = min(h, y + bh + pad), min(w, x + bw + pad)
-        near = ring[y0:y1, x0:x1] > 0
-        gb_n = gbg[y0:y1, x0:x1]
-        # 环带里的纸也用相对阈值
-        nv = gb_n[near]
-        if nv.size > 100:
-            near_paper = near & (gb_n > max(120.0, float(np.percentile(nv, 80)) * 0.92))
-        else:
-            near_paper = near
-        W_b, K_b = _paper_of(gb_n[near_paper])
-        if W_b is None or W_t is None or W_t < 100:
-            W_b, K_b = W_bg_all, K_bg_all
-        if not W_b or not W_t:
+        W_t = float(np.median(blk_t[paper_t]))
+        W_b = float(np.median(blk_b[paper_b]))
+        if W_t < 190 or W_b < 190:
             continue
-        # 只做白场等比例缩放：纸白对齐，黑场本来就接近，不用平移（避免字发灰）
-        scale = float(np.clip(W_b / W_t, 0.68, 1.55))
-        scale = 1.0 + (scale - 1.0) * float(np.clip(strength, 0, 1))
-        out[y:y + bh, x:x + bw][sub] *= scale
+        ratio = W_b / W_t
+        # 底图明显更暗说明这块压在深色画面/网点上，不是纸，跳过而不是压暗
+        if ratio < 0.92:
+            continue
+        # 白场等比缩放；上限 1.35 只用于把旧图偏暗的纸提回来，黑场不动
+        scale = float(np.clip(ratio, 0.92, 1.35))
+        scale = 1.0 + (scale - 1.0) * k
+        # 只让纸白吃到缩放，中间调/墨按比例抹一遍会在字周围提亮出一圈旧网点
+        gate = np.clip((blk_t.astype(np.float32) - 160.0) / 40.0, 0.0, 1.0)
+        adj = (1.0 + (scale - 1.0) * gate)[:, :, None]
+        out[y:y + bh, x:x + bw][sub] *= adj[sub]
 
-        # 色度：环带底图的纸色 a/b
-        if near_paper.sum() > 300:
-            ab_b = bg_lab[y0:y1, x0:x1, 1:][near_paper].mean(0)
-            sub_px = top_lab[y:y + bh, x:x + bw, 1:][sub_paper]
+        # 色度：同位置底图块内的纸色 a/b
+        sub_px = top_lab[y:y + bh, x:x + bw, 1:][paper_t]
+        sat_t = float(np.abs(sub_px - 128).max(axis=1).mean())
+        sat_std = float(sub_px.std(axis=0).max())
+        # 近似中性（整体偏色但颜色单一）→ 继承底图色偏；
+        # 真彩色内容（块内 a/b 离散大）→ 不动，避免毁彩页
+        if sat_t < 10.0 or sat_std < 7.0:
+            ab_b = bg_lab[y:y + bh, x:x + bw, 1:][paper_b].mean(0)
             ab_t = sub_px.mean(0)
-            sat_t = float(np.abs(sub_px - 128).max(axis=1).mean())
-            sat_std = float(sub_px.std(axis=0).max())
-            # 近似中性（整体偏色但颜色单一）→ 拉回中性再继承底图色偏；
-            # 真彩色内容（块内 a/b 离散大）→ 不动，避免毁彩页
-            if sat_t < 10.0 or sat_std < 7.0:
-                d_ab = (ab_b - ab_t) * float(np.clip(strength, 0, 1))
-                d_ab = np.clip(d_ab, -12, 12)
-                out_lab[y:y + bh, x:x + bw, 1][sub] += d_ab[0]
-                out_lab[y:y + bh, x:x + bw, 2][sub] += d_ab[1]
+            d_ab = np.clip((ab_b - ab_t) * k, -12, 12)
+            out_lab[y:y + bh, x:x + bw, 1][sub] += d_ab[0]
+            out_lab[y:y + bh, x:x + bw, 2][sub] += d_ab[1]
         touched[y:y + bh, x:x + bw] |= sub
 
-    if not touched.any():
-        return top_path
     # RGB 结果 + LAB 色度修正合并
     res = np.clip(out, 0, 255).astype(np.uint8)
     res_lab = cv2.cvtColor(res, cv2.COLOR_BGR2LAB).astype(np.float32)
     res_lab[touched, 1] = out_lab[touched, 1]
     res_lab[touched, 2] = out_lab[touched, 2]
     res = cv2.cvtColor(np.clip(res_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+    # 块内底纹还原：逐块纸白对齐只解决「纸」的色差，块里的网点/线画仍来自旧页
+    # （网点更糊、灰度偏移），和块外底图一比就是一块补丁。这里在蒙版内做差异门控：
+    # 只有上层和底图**真正不同**的地方（译文笔画、擦除白）保留上层，其余一律用底图
+    # 像素 —— 块内画面与块外同源，接缝从根上消失。
+    res_gray = cv2.cvtColor(res, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    blur_r = cv2.GaussianBlur(res_gray, (0, 0), 1.8)
+    blur_b = cv2.GaussianBlur(gbg.astype(np.float32), (0, 0), 1.8)
+    # 平滑差找「结构不同」，像素差兜底：
+    # 小字笔画只有 2~3px，平滑后会和底图相近的字形混在一起被判成背景，
+    # 换成底图后笔画被啃出洞、剩下半透明灰字。像素级差异大的位置一律保留上层。
+    diff_smooth = np.abs(blur_r - blur_b)
+    diff_pix = np.abs(res_gray - gbg.astype(np.float32))
+    changed = ((diff_smooth > 65) | (diff_pix > 30)).astype(np.uint8)
+    changed = cv2.dilate(changed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    changed = cv2.morphologyEx(changed, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    w_bg = (1.0 - changed.astype(np.float32)) * m.astype(np.float32) * k
+    w_bg = cv2.GaussianBlur(w_bg, (0, 0), 1.0)[:, :, None]
+    res = np.clip(res.astype(np.float32) * (1 - w_bg) + bg.astype(np.float32) * w_bg,
+                  0, 255).astype(np.uint8)
 
     # 边界羽化 2px：在蒙版边缘把修正结果与原图混合，避免块边出现台阶
     soft = cv2.GaussianBlur(m.astype(np.float32) * 255, (0, 0), 1.2)[:, :, None] / 255.0

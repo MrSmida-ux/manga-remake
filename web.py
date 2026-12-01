@@ -2,6 +2,8 @@ import io
 import os
 import re
 import shutil
+import atexit
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote
@@ -63,7 +65,7 @@ from utils import infer_single_image, ps_auto_composite_layers, match_comics_2, 
 
 # 文字检测增强（可选）：模型或依赖缺失时自动退回原逻辑，不影响主流程
 try:
-    from textdet import load_detector as load_text_detector
+    from textdet import load_text_detector
 
     HAS_TEXTDET = True
 except Exception as _e:
@@ -73,10 +75,12 @@ except Exception as _e:
 
 def build_text_detector(config, device):
     """按配置加载文字检测模型，返回 (detector, detect_cfg)；关闭或失败时 detector 为 None。"""
+    det_model = (config.get('textDetectModel', 'dbnet') or 'dbnet').lower()
     base = int(config.get('textDetectSize', 2048) or 2048)
     scales = sorted({max(512, base // 2), max(512, base)})
     detect_cfg = {
-        'long_side': base,
+        # CTD 输入固定为 1024 方图（letterbox），不使用多尺度
+        'long_side': 1024 if det_model == 'ctd' else base,
         'scales': tuple(scales),
         'threshold': config.get('textDetectThreshold', 0.3),
         'mode': config.get('textDetectMode', 'union'),
@@ -94,6 +98,18 @@ def build_text_detector(config, device):
     if not HAS_TEXTDET:
         return None, detect_cfg
 
+    if det_model == 'ctd':
+        # CTD 走 OpenCV DNN（CPU），与 DirectML 无关，任何机器都能开
+        try:
+            detector = load_text_detector(model='ctd')
+            print(f"文字检测增强：开启（检测器=CTD/OpenCV-DNN，模式={detect_cfg['mode']}，"
+                  f"输入=1024，阈值={detect_cfg['threshold']}）")
+            return detector, detect_cfg
+        except Exception as e:
+            print(f"[textdet] CTD 检测器加载失败（{e}），回退到 DBNet")
+            det_model = 'dbnet'
+            detect_cfg['long_side'] = base
+
     # 检测模型自己选设备：有 DirectML 就用显卡，与「使用CPU生成MASK」无关
     forced = os.environ.get("TEXTDET_FORCE", "") == "1"
     det_device = device if is_directml_device(device) else directml_device()
@@ -107,12 +123,40 @@ def build_text_detector(config, device):
 
     try:
         detector = load_text_detector(device=det_device)
-        print(f"文字检测增强：开启（检测设备={det_device}，模式={detect_cfg['mode']}，"
+        print(f"文字检测增强：开启（检测器=DBNet，检测设备={det_device}，模式={detect_cfg['mode']}，"
               f"尺度={detect_cfg['scales']}，阈值={detect_cfg['threshold']}）")
         return detector, detect_cfg
     except Exception as e:
         print(f"[textdet] 检测模型加载失败，使用原蒙版模型：{e}")
         return None, detect_cfg
+
+
+def open_first_psd(psd_paths):
+    """队列完成后打开第一个生成的 PSD；找不到或打开失败只提示，不影响流程。"""
+    for path in psd_paths:
+        if not path:
+            continue
+        # PS 保存时会强制 .psd 后缀，调用方可能传了 .jpg，这里补一次回退
+        found = next((p for p in (path, os.path.splitext(path)[0] + '.psd') if os.path.exists(p)), None)
+        if not found:
+            continue
+        print(f"第一个 PSD：{found}")
+        # 静默打开：队列刚跑完，PS 实例还在运行，通过 COM 在它内部打开文档，
+        # PS 窗口不会被提到前台；拿不到实例就只提示，不退回 startfile
+        try:
+            import win32com.client
+            pythoncom.CoInitialize()
+            try:
+                ps = win32com.client.GetActiveObject("Photoshop.Application")
+                ps.Open(found)
+            finally:
+                pythoncom.CoUninitialize()
+        except Exception as e:
+            print(f"静默打开 PSD 失败，请手动打开：{e}")
+        return found
+    if psd_paths:
+        print(f"未找到生成的 PSD：{psd_paths[0]}")
+    return None
 
 # 关键配置：static_folder 指定静态文件根目录为 web
 # Flask 自动将 / 映射为 web/index.html，且支持访问目录内所有文件
@@ -313,6 +357,7 @@ def start_ps_task(param, task_id):
             selection_feather = 0
         print(f'启动队列：{task_id}')
         pythoncom.CoInitialize()
+        psd_outputs = []
         for item in task_list:
             bottom_img_path = item['rawPath']
             up_img_path = item['matchPath']
@@ -320,7 +365,8 @@ def start_ps_task(param, task_id):
                 print(f"路径不存在：{bottom_img_path}")
             if not os.path.exists(up_img_path):
                 print(f"路径不存在：{up_img_path}")
-            save_psd_path = os.path.join(os.path.dirname(bottom_img_path), 'auto_PSD', item['raw'])
+            save_psd_path = os.path.join(os.path.dirname(bottom_img_path), 'auto_PSD',
+                                         os.path.splitext(item['raw'])[0] + '.psd')
             os.makedirs(os.path.dirname(save_psd_path), exist_ok=True)
             if no_mask:
                 mask_path = None
@@ -339,9 +385,14 @@ def start_ps_task(param, task_id):
                                      selection_feather=selection_feather,
                                      do_action=do_action, filter_only_selection=config['filterOnlySelection'],
                                      auto_gray=config['autoGray'], save_psd_path=save_psd_path)
+            psd_outputs.append(save_psd_path)
             # print(f"PSD已保存：{save_psd_path}")
         pythoncom.CoUninitialize()
         print(f"队列已完成...")
+        if config.get('openFirstPsd', True):
+            open_first_psd(psd_outputs)
+        elif psd_outputs:
+            print(f"第一个 PSD：{psd_outputs[0]}")
     except Exception as e:
         import traceback
         print(traceback.format_exc())
@@ -400,6 +451,7 @@ def start_ps_white_task(param, task_id):
             p for p in Path(task_path).glob('*')
             if p.suffix.lower() in ['.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.gif', '.webp'] and p.is_file()
         ]
+        psd_outputs = []
         for item in images_:
             if not os.path.exists(item):
                 print(f"路径不存在：{item}")
@@ -415,8 +467,13 @@ def start_ps_white_task(param, task_id):
                           selection_feather=selection_feather,
                           do_action=do_action, white_opacity=config['white_opacity'],
                           auto_gray=config['autoGray'], save_psd_path=save_psd_path)
+            psd_outputs.append(save_psd_path)
         pythoncom.CoUninitialize()
         print(f"队列已完成...")
+        if config.get('openFirstPsd', True):
+            open_first_psd(psd_outputs)
+        elif psd_outputs:
+            print(f"第一个 PSD：{psd_outputs[0]}")
     except Exception as e:
         import traceback
         print(traceback.format_exc())
@@ -552,5 +609,39 @@ def start_rename():
     }
 
 
+_ahk_proc = None
+
+
+def start_ps_hotkeys():
+    """随项目启动 PS 校对快捷键；AHK 会盯住本进程，项目退出时一起退出。"""
+    global _ahk_proc
+    exe = os.path.join('G:/devTools/AutoHotkey', 'AutoHotkey64.exe')
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'PS脚本', 'PS校对按键.ahk')
+    if not (os.path.exists(exe) and os.path.exists(script)):
+        print(f'PS 校对快捷键未启动：缺少 {exe} 或 {script}')
+        return
+    try:
+        _ahk_proc = subprocess.Popen([exe, script, str(os.getpid())],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atexit.register(stop_ps_hotkeys)
+        print('PS 校对快捷键已启动：Alt+Z=红色叠加  Alt+X=交换黑白  Alt+C=下一张  Alt+V=蒙版视图')
+    except Exception as e:
+        print(f'PS 校对快捷键启动失败：{e}')
+
+
+def stop_ps_hotkeys():
+    global _ahk_proc
+    if _ahk_proc and _ahk_proc.poll() is None:
+        try:
+            _ahk_proc.terminate()
+        except Exception:
+            pass
+    _ahk_proc = None
+
+
 if __name__ == '__main__':
-    app.run(debug=False, host='0.0.0.0', port=5000)
+    start_ps_hotkeys()
+    try:
+        app.run(debug=False, host='0.0.0.0', port=5000)
+    finally:
+        stop_ps_hotkeys()

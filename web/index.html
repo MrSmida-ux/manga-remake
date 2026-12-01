@@ -99,6 +99,7 @@
                         <div>3. 给上层图施加滤镜等操作</div>
                         <div>4. 保存前执行PS自定义的动作</div>
                         <div>5. 保存在底图文件夹下的auto_PSD目录</div>
+                        <div>6. 队列完成后在 PS 里静默打开第一个 PSD，不抢前台（可关）</div>
                     </el-collapse-item>
                 </el-collapse>
                 <div v-if="match_groups.length === 0">
@@ -123,17 +124,24 @@
 
                     <div class="section-title">
                         <span>文字检测增强</span>
-                        <el-tag size="mini" type="warning" effect="plain">仅 AMD 显卡</el-tag>
+                        <el-tag size="mini" type="warning" effect="plain">AMD / CPU</el-tag>
                     </div>
                     <div class="opt-row">
                         <el-switch v-model="config.textDetect" @change="saveConfig"></el-switch>
                         <span class="opt-label">启用 <span class="opt-sub">补气泡框外的文字</span></span>
                         <el-tooltip placement="top" popper-class="ui-tip"
-                                    content="仅 AMD 显卡（DirectML）可用；NVIDIA/CPU 或缺检测权重时自动按原蒙版逻辑运行。检测固定走显卡，不受「使用 CPU 生成 MASK」影响。">
+                                    content="DBNet 需 AMD 显卡（DirectML）；CTD 走 OpenCV DNN，CPU 即可。缺检测权重时自动按原蒙版逻辑运行。">
                             <i class="el-icon-info opt-info"></i>
                         </el-tooltip>
                     </div>
                     <div class="opt-indent" v-if="config.textDetect">
+                        <div class="opt-line">
+                            <el-select v-model="config.textDetectModel" size="small" style="width:100%;"
+                                       @change="saveConfig">
+                                <el-option label="检测器：CTD（comic-text-detector，CPU，默认）" value="ctd"></el-option>
+                                <el-option label="检测器：DBNet（AMD 显卡，多尺度）" value="dbnet"></el-option>
+                            </el-select>
+                        </div>
                         <div class="opt-line">
                             <el-select v-model="config.textDetectMode" size="small" style="width:100%;"
                                        @change="saveConfig">
@@ -282,6 +290,10 @@
                         <el-input v-model="config.UseActionName" size="small" style="width:150px;"
                                   placeholder="动作名" @blur="saveConfig">
                         </el-input>
+                    </div>
+                    <div class="opt-row">
+                        <el-switch v-model="config.openFirstPsd" @change="saveConfig"></el-switch>
+                        <span class="opt-label">完成后在 PS 里静默打开第一个 PSD（不抢前台）</span>
                     </div>
 
                     <div class="action-bar">
