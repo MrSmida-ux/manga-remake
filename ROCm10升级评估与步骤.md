@@ -77,7 +77,9 @@ python\python.exe -m pip freeze > E:\Temp\env-py38-freeze.txt
 G:\devTools\python311\python.exe --version
 ```
 
-> 选 3.11 而不是 3.13：项目锁定的 numpy 1.24.4 / scikit-learn 1.3.2 / scikit-image 0.21 / pillow-avif-plugin 1.4.6 都有 cp311 轮子，改动最小；AMD 官方轮子也覆盖 cp311。
+> 选 3.11 而不是 3.13：项目锁定的 numpy / scikit-learn / scikit-image / pillow-avif-plugin 都有 cp311 轮子，改动最小；AMD 官方轮子也覆盖 cp311。
+>
+> 2026-12-02 已按此装好 **Python 3.11.9**（3.11 最后一个带二进制安装包的版本）：`G:\devTools\python311`，未进 PATH、未注册 py 启动器。
 
 ### 2. 建独立虚拟环境（放 E 盘）
 
@@ -107,13 +109,13 @@ E:\project\manga-remake-rocm\venv\Scripts\python.exe -m pip install --index-url 
 
 ```bat
 E:\project\manga-remake-rocm\venv\Scripts\python.exe -m pip install ^
-  Flask==3.0.3 numpy==1.24.4 opencv-python==4.12.0.88 ^
+  Flask==3.0.3 numpy==1.26.4 opencv-python==4.10.0.84 ^
   photoshop-python-api==0.24.1 pillow==10.4.0 pillow-avif-plugin==1.4.6 ^
   pywin32==311 scikit-learn==1.3.2 scikit-image==0.21.0 tqdm==4.67.1 einops ^
   onnxruntime-directml==1.19.2
 ```
 
-> 若 pip 对 numpy 报版本冲突，再升到 `numpy==1.26.4`。不要直接 `pip install -r requirements.txt`，那会把 torch 2.4.1 装回来。
+> **为什么不是 requirements.txt 里的版本**：py3.11 上 `opencv-python 4.12.0.88` 强制要求 numpy≥2，而 scikit-image 0.21 / scikit-learn 1.3.2 是按 numpy 1.x ABI 编译的，装 numpy 2 会直接 import 失败。opencv 4.10 用的是同一套 Python API，numpy 1.x 可用；numpy 取 1.26.4（比 1.24.4 对新轮子更稳，实测与 torchvision/opencv 无冲突）。不要直接 `pip install -r requirements.txt`，那会把 torch 2.4.1 装回来。
 
 ### 5. 验证 ROCm
 
@@ -149,6 +151,20 @@ E:\project\manga-remake-rocm\venv\Scripts\python.exe -m pip freeze > E:\Temp\env
 - 耗时：记录整页时间；预期 3.6s → 3.1s 左右；
 - 若蒙版差异明显或算子报错回退 CPU，先记录日志再决定是否继续。
 
+### 实测结果（2026-12-02，本机已完成）
+
+Python 3.11.9 + venv（`E:\project\manga-remake-rocm\venv`）已装好，torch/torchvision 及 ROCm 运行时共 20 个包安装成功。
+
+| 项 | 结果 |
+| --- | --- |
+| `torch.__version__` | `2.13.0+rocm10.2.0` |
+| `torch.cuda.is_available()` / 设备名 | `True` / `AMD Radeon RX 7900 XTX` |
+| 512×512 UNet 热态（0098） | **0.039–0.041 s/页**（CPU 3.8 环境同图 0.249 s/页，约 6 倍） |
+| 首帧开销 | 每进程首次约 6.6 s（MIOpen 编译/加载内核），之后恢复正常 |
+| 蒙版一致性 | 与 CPU 版逐像素相同：差异 0 px，IoU 1.0，非零像素 55590 |
+| CTD 文字检测 | 后端 `ort`（DirectML），单次约 0.19 s（含融合后处理） |
+| `import web` | 通过，`choose_device()` 返回 `cuda` |
+
 ### 8. 回滚
 
 - 原 `python\` 目录、`start.bat`、系统 PATH 均未改动，双击 `start.bat` 即可回到原环境；
@@ -165,6 +181,8 @@ E:\project\manga-remake-rocm\venv\Scripts\python.exe -m pip freeze > E:\Temp\env
 6. **磁盘**：ROCm 运行时 + 轮子体积较大，环境和缓存都放 E 盘；C 盘 5.5G 不够折腾。
 7. **首次推理慢**：ROCm 首次会编译/加载内核，几十秒后恢复正常。
 8. **WSL2 路线不可行**：本项目靠 COM 驱动 Windows 版 PS，不能整体搬进 WSL。
+9. **scikit-learn 必须先于 torch 导入会炸**：先 `import sklearn` 再 `import torch` 会报 `OSError: [WinError 1114] DLL 初始化例程失败`（ROCm 运行时 preload 冲突）。项目里的 `web.py` / `train.py` 都是 torch 先导入，没影响；自己写测试脚本时把 `import torch` 放最前面。
+10. **MIOpen 首帧慢属正常**：每进程第一次卷积会编译内核（约 6.6 s），web 服务启动后第一页慢、后面 0.04 s/页；日志里的 `MIOpen: Warning ... fdb/lgbm` 可忽略。
 
 ## 六、资料来源
 
