@@ -6,7 +6,9 @@
 UNet 文字分割 + DBNet 文字行检测，训练集含 Manga109。
 
 与 DBNet 后端的区别只在「概率图从哪来」：
-- 用 OpenCV DNN 跑 ONNX，不需要 onnxruntime；
+- 优先用 ONNX Runtime + DirectML 跑（AMD/NVIDIA/核显都行），
+  没装 onnxruntime 或没有 DML 设备时退回 OpenCV DNN（CPU）；
+  环境变量 TEXTDET_CTD_BACKEND=cv2 可强制走 CPU；
 - 输入按 YOLOv5 letterbox 方式缩到正方形（保持比例、补灰边），
   输出 seg（文字分割）与 det（文字行概率）取最大，还原到原图尺寸；
 - 阈值、滞后阈值、笔画吸附、差异门控等后处理仍由 merge_masks 完成。
@@ -39,18 +41,41 @@ def find_weight(root=None):
 
 
 class CTDDetector:
-    """包住 cv2.dnn.Net，保持和 DBNet 检测器一样的调用方式。"""
+    """包住 cv2.dnn.Net 或 onnxruntime.InferenceSession，调用方式保持一致。"""
 
     kind = "ctd"
 
-    def __init__(self, net, weight_path, input_size=1024):
+    def __init__(self, net, weight_path, input_size=1024, backend="cv2"):
         self.net = net
         self.weight_path = weight_path
         self.input_size = int(input_size)
-        self.output_names = net.getUnconnectedOutLayersNames()
+        self.backend = backend
+        if backend == "ort":
+            self.input_name = net.get_inputs()[0].name
+            self.output_names = [o.name for o in net.get_outputs()]
+        else:
+            self.output_names = net.getUnconnectedOutLayersNames()
 
     def eval(self):
         return self
+
+
+def _load_ort_session(weight_path):
+    """建 DirectML 会话；没装 onnxruntime 或没有 DML 设备时返回 None。"""
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return None
+    if "DmlExecutionProvider" not in ort.get_available_providers():
+        return None
+    so = ort.SessionOptions()
+    # 这模型上 ENABLE_ALL 的图优化耗时和收益不成比例，基础优化即可
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    so.log_severity_level = 3
+    return ort.InferenceSession(
+        weight_path, sess_options=so,
+        providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+        provider_options=[{"device_id": 0}, {}])
 
 
 def load_ctd(weight_path=None, input_size=1024):
@@ -61,11 +86,24 @@ def load_ctd(weight_path=None, input_size=1024):
         )
     if not weight_path.lower().endswith(".onnx"):
         raise ValueError("CTD 后端需要 comictextdetector.pt.onnx（OpenCV DNN 只能读 ONNX）")
-    key = (os.path.abspath(weight_path), int(input_size))
+    forced = os.environ.get("TEXTDET_CTD_BACKEND", "").strip().lower()
+    key = (os.path.abspath(weight_path), int(input_size), forced)
     if key in _CACHE:
         return _CACHE[key]
-    net = cv2.dnn.readNetFromONNX(weight_path)
-    detector = CTDDetector(net, weight_path, input_size=input_size)
+
+    detector = None
+    if forced != "cv2":
+        try:
+            sess = _load_ort_session(weight_path)
+            if sess is not None:
+                detector = CTDDetector(sess, weight_path, input_size=input_size, backend="ort")
+                print("CTD 后端：ONNX Runtime DirectML（显卡）")
+        except Exception as e:
+            print(f"CTD 的 DirectML 后端不可用，改用 OpenCV DNN（CPU）：{e}")
+    if detector is None:
+        net = cv2.dnn.readNetFromONNX(weight_path)
+        detector = CTDDetector(net, weight_path, input_size=input_size, backend="cv2")
+        print("CTD 后端：OpenCV DNN（CPU）")
     _CACHE[key] = detector
     return detector
 
@@ -101,9 +139,13 @@ def predict_ctd_mask(det, img_bgr, long_side=None, scales=None):
 
     canvas, left, top, nw, nh = _letterbox(img_bgr, size)
     rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
-    blob = cv2.dnn.blobFromImage(rgb, scalefactor=1.0 / 255.0, size=(size, size))
-    det.net.setInput(blob)
-    outs = det.net.forward(det.output_names)
+    if getattr(det, "backend", "cv2") == "ort":
+        x = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+        outs = det.net.run(det.output_names, {det.input_name: x})
+    else:
+        blob = cv2.dnn.blobFromImage(rgb, scalefactor=1.0 / 255.0, size=(size, size))
+        det.net.setInput(blob)
+        outs = det.net.forward(det.output_names)
     out = dict(zip(det.output_names, outs))
 
     seg = out.get("seg")

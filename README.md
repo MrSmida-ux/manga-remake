@@ -64,7 +64,7 @@ python web.py
 原项目只按「气泡框」出蒙版，气泡框外的旁白、拟声词、压在人物身上的竖排文字容易漏，手工补蒙版很费时间。本分支补了两块：
 
 1. **文字检测增强**：移植 manga-image-translator 系的两个检测器（`textdet/`），在原蒙版基础上把画面上所有文字按笔画识别出来再合并，气泡外的字也能盖住。前端「自动重置」页有开关、检测器（CTD / DBNet）和模式（并集 / 仅文字检测 / 仅原模型）。
-   - **CTD**（默认）：comic-text-detector，OpenCV DNN 跑 ONNX，纯 CPU 可用，不需要 AMD 显卡；
+   - **CTD**（默认）：comic-text-detector，ONNX 推理；装了 `onnxruntime-directml` 就用 DirectML 显卡加速，没有则自动退回 OpenCV DNN 纯 CPU；
    - **DBNet**：需要 AMD 显卡（DirectML），多尺度推理；NVIDIA / 纯 CPU 环境会**自动按原来的逻辑运行**。
    两套权重都要手动下载放到 `weight_det/`（体积超 GitHub 限制，不在仓库里），步骤见 [文字检测增强说明.md](文字检测增强说明.md)
 2. **PS 校对脚本**（`PS脚本/`）：打开整册、上一张 / 下一张（自动保存 + 设视图）、一键在「原图 / 蒙版」间切换，用于人工逐页校对蒙版。

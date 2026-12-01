@@ -14,6 +14,13 @@ from flask import Flask, send_from_directory, send_file, request
 import pythoncom
 from photoshop import Session
 
+# 必须在 torch_directml 之前导入：torch_directml 载入后，再创建 ORT 的
+# DmlExecutionProvider 会话会报 E_INVALIDARG
+try:
+    import onnxruntime  # noqa: F401
+except Exception:
+    pass
+
 # 尝试加载 AMD/Intel/NVIDIA(笔记本双卡) 等 DirectX 12 GPU 后端
 try:
     import torch_directml
@@ -99,10 +106,10 @@ def build_text_detector(config, device):
         return None, detect_cfg
 
     if det_model == 'ctd':
-        # CTD 走 OpenCV DNN（CPU），与 DirectML 无关，任何机器都能开
+        # CTD 自己选后端：有 onnxruntime-directml 走显卡，否则 OpenCV DNN(CPU)
         try:
             detector = load_text_detector(model='ctd')
-            print(f"文字检测增强：开启（检测器=CTD/OpenCV-DNN，模式={detect_cfg['mode']}，"
+            print(f"文字检测增强：开启（检测器=CTD，模式={detect_cfg['mode']}，"
                   f"输入=1024，阈值={detect_cfg['threshold']}）")
             return detector, detect_cfg
         except Exception as e:

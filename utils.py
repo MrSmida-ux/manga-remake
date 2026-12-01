@@ -785,6 +785,56 @@ def find_good_matches(
     return True, good, src_pts, dst_pts
 
 
+def _edge_map(gray):
+    """梯度幅值图：对整体明暗/纸色不敏感，适合跨扫描版本做 ECC。"""
+    g = cv2.GaussianBlur(gray, (3, 3), 0)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy)
+    return mag / (float(mag.max()) + 1e-6)
+
+
+def _refine_alignment(ref_gray, img_gray, H, max_correction=4.0, min_cc=0.2, ecc_max_side=720):
+    """在粗对齐结果上用 ECC 精修单应矩阵，压掉残余的 1~2 px 误差。
+
+    ECC 要求两张图同尺寸，所以先把上层图按 H 粗对齐到基准尺寸；
+    精修在小图上做（大页全分辨率跑要好几秒），得到的修正量再复合回 H，
+    最终仍只对原图重采样一次。失败、相关性太低或修正量过大时原样返回 H。
+    """
+    if H is None:
+        return H
+    h, w = ref_gray.shape[:2]
+    try:
+        coarse = cv2.warpPerspective(img_gray, H, (w, h),
+                                     flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_REPLICATE)
+        s = min(1.0, float(ecc_max_side) / max(h, w))
+        ws, hs = max(2, int(round(w * s))), max(2, int(round(h * s)))
+        if s < 1.0:
+            ref_small = cv2.resize(ref_gray, (ws, hs), interpolation=cv2.INTER_AREA)
+            coarse_small = cv2.resize(coarse, (ws, hs), interpolation=cv2.INTER_AREA)
+        else:
+            ref_small, coarse_small = ref_gray, coarse
+        ea, eb = _edge_map(ref_small), _edge_map(coarse_small)
+        if float(ea.std()) < 1e-4 or float(eb.std()) < 1e-4:
+            return H
+        W = np.eye(3, dtype=np.float32)
+        crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 1e-5)
+        cc, W = cv2.findTransformECC(ea, eb, W, cv2.MOTION_HOMOGRAPHY, crit, None, 5)
+        if cc < min_cc:
+            return H
+        # W 是「小图基准 → 小图粗对齐」的映射，换回原图坐标后再与 H 复合
+        S = np.array([[ws / float(w), 0, 0], [0, hs / float(h), 0], [0, 0, 1]], np.float64)
+        Wc = np.linalg.inv(S) @ np.linalg.inv(W.astype(np.float64)) @ S
+        pts = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
+        moved = cv2.perspectiveTransform(pts, Wc) - pts
+        if float(np.linalg.norm(moved.reshape(-1, 2), axis=1).mean()) > max_correction:
+            return H
+        return Wc @ H
+    except Exception:
+        return H
+
+
 def align_images(
         ref_path: str,
         img_path: str,
@@ -830,10 +880,14 @@ def align_images(
             print(f"内点比例过低，对齐不可靠")
         return None
 
+    # ECC 精修：RANSAC 单应矩阵通常还差 1~2 px，用梯度图做亚像素级校正
+    H = _refine_alignment(ref_gray, img_gray, H)
+
     # 透视变换
     h, w = ref.shape[:2]
     aligned = cv2.warpPerspective(
         img, H, (w, h),
+        flags=cv2.INTER_CUBIC,
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=fill_color
     )
@@ -864,9 +918,8 @@ def align_layer_to_base(top_bgr, base_bgr, min_good_matches: int = 100):
     if top_bgr is None or base_bgr is None:
         return top_bgr
     h, w = base_bgr.shape[:2]
-    if top_bgr.shape[:2] == (h, w):
-        return top_bgr
-    resized = cv2.resize(top_bgr, (w, h), interpolation=cv2.INTER_AREA)
+    resized = top_bgr if top_bgr.shape[:2] == (h, w) else \
+        cv2.resize(top_bgr, (w, h), interpolation=cv2.INTER_AREA)
     try:
         ref_gray = cv2.cvtColor(base_bgr, cv2.COLOR_BGR2GRAY)
         img_gray = cv2.cvtColor(top_bgr, cv2.COLOR_BGR2GRAY)
@@ -877,7 +930,9 @@ def align_layer_to_base(top_bgr, base_bgr, min_good_matches: int = 100):
         H, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
         if H is None or mask is None or mask.sum() / len(good) < 0.5:
             return resized
+        H = _refine_alignment(ref_gray, img_gray, H)
         return cv2.warpPerspective(top_bgr, H, (w, h),
+                                   flags=cv2.INTER_CUBIC,
                                    borderMode=cv2.BORDER_CONSTANT,
                                    borderValue=(255, 255, 255))
     except Exception:
