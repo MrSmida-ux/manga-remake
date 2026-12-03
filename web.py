@@ -85,9 +85,10 @@ def build_text_detector(config, device):
     det_model = (config.get('textDetectModel', 'dbnet') or 'dbnet').lower()
     base = int(config.get('textDetectSize', 2048) or 2048)
     scales = sorted({max(512, base // 2), max(512, base)})
+    # CTD 固定 1024 方图；Koharu Layout 固定 1920 方图；都不使用多尺度
+    fixed_size = 1024 if det_model == 'ctd' else (1920 if det_model == 'koharu' else base)
     detect_cfg = {
-        # CTD 输入固定为 1024 方图（letterbox），不使用多尺度
-        'long_side': 1024 if det_model == 'ctd' else base,
+        'long_side': fixed_size,
         'scales': tuple(scales),
         'threshold': config.get('textDetectThreshold', 0.3),
         'mode': config.get('textDetectMode', 'union'),
@@ -105,15 +106,16 @@ def build_text_detector(config, device):
     if not HAS_TEXTDET:
         return None, detect_cfg
 
-    if det_model == 'ctd':
-        # CTD 自己选后端：有 onnxruntime-directml 走显卡，否则 OpenCV DNN(CPU)
+    if det_model in ('ctd', 'koharu'):
+        # 两者都自己选后端：有 onnxruntime-directml 走显卡，否则 CPU
+        label = 'CTD' if det_model == 'ctd' else 'Koharu Layout'
         try:
-            detector = load_text_detector(model='ctd')
-            print(f"文字检测增强：开启（检测器=CTD，模式={detect_cfg['mode']}，"
-                  f"输入=1024，阈值={detect_cfg['threshold']}）")
+            detector = load_text_detector(model=det_model)
+            print(f"文字检测增强：开启（检测器={label}，模式={detect_cfg['mode']}，"
+                  f"输入={fixed_size}，阈值={detect_cfg['threshold']}）")
             return detector, detect_cfg
         except Exception as e:
-            print(f"[textdet] CTD 检测器加载失败（{e}），回退到 DBNet")
+            print(f"[textdet] {label} 检测器加载失败（{e}），回退到 DBNet")
             det_model = 'dbnet'
             detect_cfg['long_side'] = base
 

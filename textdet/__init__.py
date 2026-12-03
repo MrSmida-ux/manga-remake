@@ -3,8 +3,9 @@
 两个可选检测器，都只取像素级输出，不做 bbox 后处理，
 所以不需要 pyclipper / shapely 这类依赖：
 
-- dbnet：DBNet + resnet34，取 **mask 分支**（默认）；
-- ctd：comic-text-detector（OpenCV DNN 跑 ONNX，seg + 文字行概率）。
+- dbnet：DBNet + resnet34，取 **mask 分支**；
+- ctd：comic-text-detector（OpenCV DNN 跑 ONNX，seg + 文字行概率）；
+- koharu：Koharu Layout HighRes（RF-DETR Seg 2XL，实例分割 text/SFX）。
 """
 
 from .detector import (
@@ -22,6 +23,9 @@ def load_text_detector(model="dbnet", device=None, weight_path=None):
     if model in ("ctd", "comic", "comictextdetector"):
         from .ctd import load_ctd
         return load_ctd(weight_path=weight_path)
+    if model in ("koharu", "layout", "koharu-layout", "rf-detr"):
+        from .koharu import load_koharu
+        return load_koharu(weight_path=weight_path)
     return load_detector(weight_path=weight_path, device=device)
 
 

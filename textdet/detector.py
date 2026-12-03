@@ -94,6 +94,9 @@ def predict_text_mask(net, img_bgr, long_side=None, device=None, scales=None):
     if getattr(net, "kind", "dbnet") == "ctd":
         from .ctd import predict_ctd_mask
         return predict_ctd_mask(net, img_bgr, long_side=long_side, scales=scales)
+    if getattr(net, "kind", "dbnet") == "koharu":
+        from .koharu import predict_koharu_mask
+        return predict_koharu_mask(net, img_bgr, long_side=long_side, scales=scales)
 
     if device is None:
         device = _net_device(net)

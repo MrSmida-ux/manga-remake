@@ -130,7 +130,7 @@
                         <el-switch v-model="config.textDetect" @change="saveConfig"></el-switch>
                         <span class="opt-label">启用 <span class="opt-sub">补气泡框外的文字</span></span>
                         <el-tooltip placement="top" popper-class="ui-tip"
-                                    content="DBNet 需 AMD 显卡（DirectML）；CTD 优先 DirectML 显卡加速，没有则自动退回 CPU。缺检测权重时自动按原蒙版逻辑运行。">
+                                    content="Koharu Layout（推荐，实例分割）/ CTD 优先 DirectML 显卡加速，没有则自动退回 CPU；DBNet 需 AMD 显卡（DirectML）。缺检测权重时自动按原蒙版逻辑运行。">
                             <i class="el-icon-info opt-info"></i>
                         </el-tooltip>
                     </div>
@@ -138,6 +138,7 @@
                         <div class="opt-line">
                             <el-select v-model="config.textDetectModel" size="small" style="width:100%;"
                                        @change="saveConfig">
+                                <el-option label="检测器：Koharu Layout（RF-DETR 实例分割，推荐）" value="koharu"></el-option>
                                 <el-option label="检测器：CTD（comic-text-detector，默认，优先显卡）" value="ctd"></el-option>
                                 <el-option label="检测器：DBNet（AMD 显卡，多尺度）" value="dbnet"></el-option>
                             </el-select>
