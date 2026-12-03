@@ -26,6 +26,13 @@ _CACHE = {}
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# 用到 DBNet 时按需下载（约 308MB）：国内 ModelScope 优先，失败再试 GitHub release
+_WEIGHT_URLS = (
+    "https://www.modelscope.cn/models/hgmzhn/manga-translator-ui/resolve/master/detect-20241225.ckpt",
+    "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/detect-20241225.ckpt",
+)
+_MIN_WEIGHT_BYTES = 280 * 1024 * 1024
+
 
 def find_weight(root=None):
     """在 weight_det/ 下找检测权重，找不到再看 weight/ 是否被误放。"""
@@ -42,11 +49,10 @@ def find_weight(root=None):
 
 def load_detector(weight_path=None, device=None):
     """加载检测模型。device 可以是 torch.device / 字符串 / directml 设备。"""
-    weight_path = weight_path or find_weight()
-    if not weight_path or not os.path.exists(weight_path):
-        raise FileNotFoundError(
-            "未找到文字检测权重，请把 detect-20241225.ckpt 放到 weight_det/ 目录"
-        )
+    # 真正开始检测时才拉权重；已有文件直接复用，不再走网络
+    from .weights import ensure_weight
+    weight_path = ensure_weight(weight_path or find_weight(), _WEIGHT_URLS,
+                                _MIN_WEIGHT_BYTES, "dbnet", "detect-20241225.ckpt")
     if device is None:
         device = torch.device("cpu")
     key = (os.path.abspath(weight_path), str(device))

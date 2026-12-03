@@ -29,6 +29,14 @@ _WEIGHT_NAMES = (
     "koharu_layout_highres.onnx",
 )
 
+# 权重不在仓库里：真正用到 Koharu 检测器时才从这里拉（约 174MB）。
+# 国内镜像优先，失败再试 huggingface 源；下载到 .part 后再原子改名。
+_WEIGHT_URLS = (
+    "https://hf-mirror.com/erdeneetemp/koharu-layout-highres-onnx/resolve/main/model.onnx",
+    "https://huggingface.co/erdeneetemp/koharu-layout-highres-onnx/resolve/main/model.onnx",
+)
+_MIN_WEIGHT_BYTES = 160 * 1024 * 1024  # 低于此值视为下载不完整
+
 # 官方推荐的每类置信度阈值
 _CLASS_THRESHOLDS = (0.25, 0.30, 0.50, 0.40)
 _INPUT_SIZE = 1920
@@ -43,6 +51,13 @@ def find_weight(root=None):
         if os.path.exists(path):
             return path
     return None
+
+
+def ensure_koharu_weight(weight_path=None, log=print):
+    """用到检测器时才拉权重；已有有效文件直接返回，不重复走网络。"""
+    from .weights import ensure_weight
+    return ensure_weight(weight_path or find_weight(), _WEIGHT_URLS,
+                         _MIN_WEIGHT_BYTES, "koharu", _WEIGHT_NAMES[0], log)
 
 
 class KoharuDetector:
@@ -62,11 +77,8 @@ class KoharuDetector:
 
 
 def load_koharu(weight_path=None, input_size=_INPUT_SIZE):
-    weight_path = weight_path or find_weight()
-    if not weight_path or not os.path.exists(weight_path):
-        raise FileNotFoundError(
-            "未找到 Koharu Layout 权重，请把 koharu-layout-highres.onnx 放到 weight_det/ 目录"
-        )
+    # 真正开始检测时才拉权重；已有文件直接复用，不再走网络
+    weight_path = ensure_koharu_weight(weight_path)
     key = (os.path.abspath(weight_path), int(input_size))
     if key in _CACHE:
         return _CACHE[key]

@@ -30,6 +30,13 @@ _WEIGHT_NAMES = (
     "comictextdetector.pt",
 )
 
+# 用到 CTD 时按需下载（约 95MB）：GitHub release，失败再试 hf-mirror 同名镜像
+_WEIGHT_URLS = (
+    "https://github.com/zyddnys/manga-image-translator/releases/download/beta-0.3/comictextdetector.pt.onnx",
+    "https://hf-mirror.com/zyddnys/manga-image-translator/resolve/beta-0.3/comictextdetector.pt.onnx",
+)
+_MIN_WEIGHT_BYTES = 80 * 1024 * 1024
+
 
 def find_weight(root=None):
     root = root or _ROOT
@@ -79,11 +86,10 @@ def _load_ort_session(weight_path):
 
 
 def load_ctd(weight_path=None, input_size=1024):
-    weight_path = weight_path or find_weight()
-    if not weight_path or not os.path.exists(weight_path):
-        raise FileNotFoundError(
-            "未找到 CTD 检测权重，请把 comictextdetector.pt.onnx 放到 weight_det/ 目录"
-        )
+    # 真正开始检测时才拉权重；已有文件直接复用
+    from .weights import ensure_weight
+    weight_path = ensure_weight(weight_path or find_weight(), _WEIGHT_URLS,
+                                _MIN_WEIGHT_BYTES, "ctd", _WEIGHT_NAMES[0])
     if not weight_path.lower().endswith(".onnx"):
         raise ValueError("CTD 后端需要 comictextdetector.pt.onnx（OpenCV DNN 只能读 ONNX）")
     forced = os.environ.get("TEXTDET_CTD_BACKEND", "").strip().lower()
