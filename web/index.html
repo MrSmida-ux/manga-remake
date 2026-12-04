@@ -139,9 +139,10 @@
                             <el-select v-model="config.textDetectModel" size="small" style="width:100%;"
                                        @change="saveConfig">
                                 <el-option label="检测器：Koharu Layout PyTorch（ROCm 显卡，推荐）" value="koharu_torch"></el-option>
-                                <el-option label="检测器：Koharu Layout ONNX（兼容性差，自动 CPU）" value="koharu"></el-option>
+                                <el-option label="检测器：Default（DBNet+ResNet34，mtu-amd 预处理）" value="default"></el-option>
                                 <el-option label="检测器：CTD（comic-text-detector，优先显卡）" value="ctd"></el-option>
-                                <el-option label="检测器：DBNet（AMD 显卡，多尺度）" value="dbnet"></el-option>
+                                <el-option label="检测器：旧 DBNet（多尺度，对照用）" value="dbnet"></el-option>
+                                <el-option label="检测器：Koharu Layout ONNX（兼容性差，自动 CPU）" value="koharu"></el-option>
                             </el-select>
                         </div>
                         <div class="opt-line">

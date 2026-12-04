@@ -113,12 +113,13 @@ def build_text_detector(config, device):
     if not HAS_TEXTDET:
         return None, detect_cfg
 
-    if det_model in ('ctd', 'koharu', 'koharu_torch'):
-        # 三者都自己选后端：CTD/Koharu ONNX 走 DirectML，Koharu PyTorch 走 ROCm/CUDA SDPA
-        label = {'ctd': 'CTD', 'koharu': 'Koharu Layout ONNX',
+    if det_model in ('default', 'ctd', 'koharu', 'koharu_torch'):
+        # default/DBNet 跟随当前设备；CTD/Koharu ONNX 走 DirectML；Koharu PyTorch 走 ROCm SDPA
+        label = {'default': 'Default (DBNet+ResNet34)', 'ctd': 'CTD',
+                 'koharu': 'Koharu Layout ONNX',
                  'koharu_torch': 'Koharu Layout PyTorch'}[det_model]
         try:
-            detector = load_text_detector(model=det_model)
+            detector = load_text_detector(model=det_model, device=device if det_model == 'default' else None)
             print(f"文字检测增强：开启（检测器={label}，模式={detect_cfg['mode']}，"
                   f"输入={fixed_size}，阈值={detect_cfg['threshold']}）")
             return detector, detect_cfg

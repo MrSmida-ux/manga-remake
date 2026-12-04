@@ -97,6 +97,10 @@ def predict_text_mask(net, img_bgr, long_side=None, device=None, scales=None, th
     DBNet 对尺度敏感，同一段竖排文字在某个尺度上可能整块漏检，
     多尺度能显著降低漏检率（代价是推理时间约翻倍）。
     """
+    if getattr(net, "kind", "dbnet") == "default":
+        from .default_detector import predict_default_mask
+        return predict_default_mask(net, img_bgr, long_side=long_side,
+                                    scales=scales, threshold=threshold)
     if getattr(net, "kind", "dbnet") == "ctd":
         from .ctd import predict_ctd_mask
         return predict_ctd_mask(net, img_bgr, long_side=long_side, scales=scales)

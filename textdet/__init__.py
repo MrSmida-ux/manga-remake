@@ -29,6 +29,9 @@ def load_text_detector(model="dbnet", device=None, weight_path=None):
     if model in ("koharu_torch", "koharu-torch", "koharupt", "rfdetr"):
         from .koharu_torch import load_koharu_torch
         return load_koharu_torch(device=device, weight_path=weight_path)
+    if model in ("default", "mit", "manga-translator"):
+        from .default_detector import load_default
+        return load_default(device=device)
     return load_detector(weight_path=weight_path, device=device)
 
 
