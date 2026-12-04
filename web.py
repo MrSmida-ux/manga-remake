@@ -84,6 +84,11 @@ except Exception as _e:
 def build_text_detector(config, device):
     """按配置加载文字检测模型，返回 (detector, detect_cfg)；关闭或失败时 detector 为 None。"""
     det_model = (config.get('textDetectModel', 'dbnet') or 'dbnet').lower()
+    # 旧配置里保存的 Koharu ONNX 后端在 DirectML 上会失败；即使浏览器没刷新，
+    # 服务端也迁移到 PyTorch/SDPA 后端。
+    if det_model == 'koharu':
+        print("[textdet] 检测到旧的 Koharu ONNX 配置，自动迁移到 Koharu PyTorch")
+        det_model = 'koharu_torch'
     base = int(config.get('textDetectSize', 2048) or 2048)
     scales = sorted({max(512, base // 2), max(512, base)})
     # CTD 固定 1024 方图；两种 Koharu 都固定 1920 方图；都不使用多尺度
