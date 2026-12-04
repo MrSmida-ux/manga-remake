@@ -18,6 +18,7 @@ import torchvision.models as models
 import os
 
 from train import ResizeWithPad, MetSegDataset, TARGET_SIZE, DEVICE
+from textdet.errors import safe_error_text
 
 
 def isGrayMap(img, threshold=10, debug=False):
@@ -163,7 +164,7 @@ def infer_single_image(img_path, model, save_dir='', device=DEVICE, threshold=0.
             )
             pred_mask_img = Image.fromarray(merged)
         except Exception as e:
-            print(f"[textdet] 文字检测增强失败，已退回原蒙版：{e}")
+            print(f"[textdet] 文字检测增强失败，已退回原蒙版：{safe_error_text(e)}")
 
     # 保存掩码
     if save_dir and not os.path.isdir(save_dir):

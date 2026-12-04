@@ -15,10 +15,13 @@
 bubble / panel 是版面框，当文字盖会把整块白底贴过去，故不取。
 """
 
+import gc
 import os
 
 import cv2
 import numpy as np
+
+from .errors import safe_error_text
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _CACHE = {}
@@ -63,11 +66,14 @@ def ensure_koharu_weight(weight_path=None, log=print):
 class KoharuDetector:
     kind = "koharu"
 
-    def __init__(self, sess, weight_path, backend="ort", input_size=_INPUT_SIZE):
+    def __init__(self, sess, weight_path, backend="ort", input_size=_INPUT_SIZE,
+                 providers=None):
         self.net = sess
         self.weight_path = weight_path
         self.backend = backend
         self.input_size = int(input_size)
+        self.providers = list(providers or [])
+        self.cpu_fallback = False
         if backend == "ort":
             self.input_name = sess.get_inputs()[0].name
             self.output_names = [o.name for o in sess.get_outputs()]
@@ -75,11 +81,59 @@ class KoharuDetector:
     def eval(self):
         return self
 
+    def _bind(self, sess):
+        self.net = sess
+        self.input_name = sess.get_inputs()[0].name
+        self.output_names = [o.name for o in sess.get_outputs()]
+
+    def infer(self, input_feed):
+        """DirectML 推理失败（常见为 E_OUTOFMEMORY）时，一次性回退 CPU。"""
+        try:
+            return self.net.run(self.output_names, input_feed)
+        except Exception as exc:
+            reason = safe_error_text(exc)
+            use_dml = self.backend == "ort" and not self.cpu_fallback \
+                and any("Dml" in p for p in self.providers)
+            if not use_dml:
+                raise RuntimeError(f"Koharu 推理失败：{reason}") from exc
+            print(f"[koharu] DirectML 推理失败（{reason}），自动改用 CPU；"
+                  f"本会话后续页都走 CPU，不再重试显卡")
+            old = self.net
+            self.net = None
+            del old
+            gc.collect()
+            self._bind(_new_ort_session(self.weight_path, cpu_only=True))
+            self.providers = ["CPUExecutionProvider"]
+            self.cpu_fallback = True
+            return self.net.run(self.output_names, input_feed)
+
+
+def _new_ort_session(weight_path, cpu_only=False):
+    import onnxruntime as ort
+    available = ort.get_available_providers()
+    if cpu_only or "DmlExecutionProvider" not in available:
+        providers = ["CPUExecutionProvider"]
+        kwargs = {}
+    else:
+        providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
+        kwargs = {"provider_options": [{"device_id": 0}, {}]}
+    so = ort.SessionOptions()
+    # 这个模型上 ENABLE_ALL 的图优化耗时和收益不成比例，基础优化即可。
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    so.log_severity_level = 3
+    # DML 不支持 mem pattern / 并行执行；CPU arena 也会为 1920 方图预留大量内存。
+    so.enable_mem_pattern = False
+    so.enable_cpu_mem_arena = False
+    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    return ort.InferenceSession(weight_path, sess_options=so,
+                                providers=providers, **kwargs)
+
 
 def load_koharu(weight_path=None, input_size=_INPUT_SIZE):
     # 真正开始检测时才拉权重；已有文件直接复用，不再走网络
     weight_path = ensure_koharu_weight(weight_path)
-    key = (os.path.abspath(weight_path), int(input_size))
+    force_cpu = os.environ.get("KOHARU_FORCE_CPU", "") == "1"
+    key = (os.path.abspath(weight_path), int(input_size), force_cpu)
     if key in _CACHE:
         return _CACHE[key]
 
@@ -88,21 +142,15 @@ def load_koharu(weight_path=None, input_size=_INPUT_SIZE):
     except ImportError:
         raise RuntimeError("Koharu 后端需要 onnxruntime（建议 onnxruntime-directml）")
 
-    providers = []
-    if "DmlExecutionProvider" in ort.get_available_providers():
-        providers.append("DmlExecutionProvider")
-    providers.append("CPUExecutionProvider")
-
-    so = ort.SessionOptions()
-    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-    so.log_severity_level = 3
-    kwargs = {}
-    if providers[0] == "DmlExecutionProvider":
-        kwargs["provider_options"] = [{"device_id": 0}, {}]
-    sess = ort.InferenceSession(weight_path, sess_options=so,
-                                providers=providers, **kwargs)
-    det = KoharuDetector(sess, weight_path, backend="ort", input_size=input_size)
-    print(f"Koharu Layout 后端：ONNX Runtime（{' + '.join(providers)}）")
+    available = ort.get_available_providers()
+    providers = ["CPUExecutionProvider"] if force_cpu or \
+        "DmlExecutionProvider" not in available else \
+        ["DmlExecutionProvider", "CPUExecutionProvider"]
+    sess = _new_ort_session(weight_path, cpu_only=force_cpu)
+    det = KoharuDetector(sess, weight_path, backend="ort", input_size=input_size,
+                         providers=providers)
+    label = "CPU" if providers[0] == "CPUExecutionProvider" else "DirectML + CPU（失败自动回退）"
+    print(f"Koharu Layout 后端：ONNX Runtime（{label}）")
     _CACHE[key] = det
     return det
 
@@ -141,7 +189,11 @@ def predict_koharu_mask(det, img_bgr, long_side=None, scales=None, threshold=Non
     rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     rgb = (rgb - _MEAN) / _STD
     x = rgb.transpose(2, 0, 1)[None].astype(np.float32)
-    outs = det.net.run(det.output_names, {det.input_name: x})
+    feed = {det.input_name: x}
+    if hasattr(det, "infer"):
+        outs = det.infer(feed)
+    else:  # 兼容缓存的旧 detector 对象
+        outs = det.net.run(det.output_names, feed)
     out = dict(zip(det.output_names, outs))
 
     labels = out.get("labels")

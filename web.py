@@ -69,6 +69,7 @@ def directml_device():
 from ResNetUNet import ResNetUNet
 from utils import infer_single_image, ps_auto_composite_layers, match_comics_2, split_image, ps_auto_white, psd_to_jpg, \
     psd_to_png
+from textdet.errors import safe_error_text
 
 # 文字检测增强（可选）：模型或依赖缺失时自动退回原逻辑，不影响主流程
 try:
@@ -115,7 +116,7 @@ def build_text_detector(config, device):
                   f"输入={fixed_size}，阈值={detect_cfg['threshold']}）")
             return detector, detect_cfg
         except Exception as e:
-            print(f"[textdet] {label} 检测器加载失败（{e}），回退到 DBNet")
+            print(f"[textdet] {label} 检测器加载失败（{safe_error_text(e)}），回退到 DBNet")
             det_model = 'dbnet'
             detect_cfg['long_side'] = base
 
@@ -136,7 +137,7 @@ def build_text_detector(config, device):
               f"尺度={detect_cfg['scales']}，阈值={detect_cfg['threshold']}）")
         return detector, detect_cfg
     except Exception as e:
-        print(f"[textdet] 检测模型加载失败，使用原蒙版模型：{e}")
+        print(f"[textdet] 检测模型加载失败，使用原蒙版模型：{safe_error_text(e)}")
         return None, detect_cfg
 
 

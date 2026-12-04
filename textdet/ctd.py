@@ -105,7 +105,8 @@ def load_ctd(weight_path=None, input_size=1024):
                 detector = CTDDetector(sess, weight_path, input_size=input_size, backend="ort")
                 print("CTD 后端：ONNX Runtime DirectML（显卡）")
         except Exception as e:
-            print(f"CTD 的 DirectML 后端不可用，改用 OpenCV DNN（CPU）：{e}")
+            from .errors import safe_error_text
+            print(f"CTD 的 DirectML 后端不可用，改用 OpenCV DNN（CPU）：{safe_error_text(e)}")
     if detector is None:
         net = cv2.dnn.readNetFromONNX(weight_path)
         detector = CTDDetector(net, weight_path, input_size=input_size, backend="cv2")
