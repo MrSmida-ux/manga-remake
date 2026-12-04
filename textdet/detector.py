@@ -90,7 +90,7 @@ def _net_device(net):
         return None
 
 
-def predict_text_mask(net, img_bgr, long_side=None, device=None, scales=None):
+def predict_text_mask(net, img_bgr, long_side=None, device=None, scales=None, threshold=None):
     """返回与原图同尺寸的文字概率图（float32，0~1）。
 
     默认使用多尺度推理（1024 + 2048）取逐像素最大值：
@@ -102,10 +102,12 @@ def predict_text_mask(net, img_bgr, long_side=None, device=None, scales=None):
         return predict_ctd_mask(net, img_bgr, long_side=long_side, scales=scales)
     if getattr(net, "kind", "dbnet") == "koharu":
         from .koharu import predict_koharu_mask
-        return predict_koharu_mask(net, img_bgr, long_side=long_side, scales=scales)
+        return predict_koharu_mask(net, img_bgr, long_side=long_side,
+                                   scales=scales, threshold=threshold)
     if getattr(net, "kind", "dbnet") == "koharu_torch":
         from .koharu_torch import predict_koharu_torch_mask
-        return predict_koharu_torch_mask(net, img_bgr, long_side=long_side, scales=scales)
+        return predict_koharu_torch_mask(net, img_bgr, long_side=long_side,
+                                         scales=scales, threshold=threshold)
 
     if device is None:
         device = _net_device(net)
@@ -653,7 +655,8 @@ def text_mask_from_image(net, img_bgr, long_side=None, threshold=0.3, device=Non
         直接在上面检测，能把漏掉的整块文字补回来。仍然过差异门控，
         两版完全一样的块（未翻译的拟声字）不会被盖。
     """
-    prob = predict_text_mask(net, img_bgr, long_side=long_side, device=device, scales=scales)
+    prob = predict_text_mask(net, img_bgr, long_side=long_side, device=device,
+                             scales=scales, threshold=threshold)
     merged = merge_masks(unet_mask, prob, threshold=threshold, mode=mode,
                          dilate=dilate, min_area=min_area,
                          img_bgr=img_bgr if ink_snap else None, ink_snap=ink_snap,
@@ -665,7 +668,8 @@ def text_mask_from_image(net, img_bgr, long_side=None, threshold=0.3, device=Non
     ref_al = ref_bgr
     if ref_al.shape[:2] != (h, w):
         ref_al = cv2.resize(ref_al, (w, h), interpolation=cv2.INTER_AREA)
-    prob_ref = predict_text_mask(net, ref_al, long_side=long_side, device=device, scales=scales)
+    prob_ref = predict_text_mask(net, ref_al, long_side=long_side, device=device,
+                                 scales=scales, threshold=threshold)
     m_ref = merge_masks(None, prob_ref, threshold=threshold, mode="detect",
                         dilate=dilate, min_area=min_area,
                         img_bgr=ref_al if ink_snap else None, ink_snap=ink_snap,
