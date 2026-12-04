@@ -86,8 +86,9 @@ def build_text_detector(config, device):
     det_model = (config.get('textDetectModel', 'dbnet') or 'dbnet').lower()
     base = int(config.get('textDetectSize', 2048) or 2048)
     scales = sorted({max(512, base // 2), max(512, base)})
-    # CTD 固定 1024 方图；Koharu Layout 固定 1920 方图；都不使用多尺度
-    fixed_size = 1024 if det_model == 'ctd' else (1920 if det_model == 'koharu' else base)
+    # CTD 固定 1024 方图；两种 Koharu 都固定 1920 方图；都不使用多尺度
+    fixed_size = 1024 if det_model == 'ctd' else \
+        (1920 if det_model in ('koharu', 'koharu_torch') else base)
     detect_cfg = {
         'long_side': fixed_size,
         'scales': tuple(scales),
@@ -107,9 +108,10 @@ def build_text_detector(config, device):
     if not HAS_TEXTDET:
         return None, detect_cfg
 
-    if det_model in ('ctd', 'koharu'):
-        # 两者都自己选后端：有 onnxruntime-directml 走显卡，否则 CPU
-        label = 'CTD' if det_model == 'ctd' else 'Koharu Layout'
+    if det_model in ('ctd', 'koharu', 'koharu_torch'):
+        # 三者都自己选后端：CTD/Koharu ONNX 走 DirectML，Koharu PyTorch 走 ROCm/CUDA SDPA
+        label = {'ctd': 'CTD', 'koharu': 'Koharu Layout ONNX',
+                 'koharu_torch': 'Koharu Layout PyTorch'}[det_model]
         try:
             detector = load_text_detector(model=det_model)
             print(f"文字检测增强：开启（检测器={label}，模式={detect_cfg['mode']}，"

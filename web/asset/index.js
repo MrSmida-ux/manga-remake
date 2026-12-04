@@ -27,7 +27,7 @@ new Vue({
       textDetectDiffGate: true,
       textDetectSpeck: true,
       textDetectRefDetect: true,
-      textDetectModel: 'ctd',
+      textDetectModel: 'koharu_torch',
       textDetectMode: 'union',
       textDetectThreshold: 0.3,
       textDetectSize: 2048,
@@ -309,6 +309,10 @@ new Vue({
       temp = JSON.parse(temp)
       for (const k_ of Object.keys(temp)) {
         this.config[k_] = temp[k_]
+      }
+      // 旧版保存的 Koharu ONNX 后端在 DirectML 上会失败，自动迁移到 PyTorch/SDPA
+      if (this.config.textDetectModel === 'koharu') {
+        this.config.textDetectModel = 'koharu_torch'
       }
     }
   }
